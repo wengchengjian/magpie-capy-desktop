@@ -42,7 +42,6 @@ export class ChatUseCase {
       toolChoice: request.toolChoice,
       parallel: request.parallelToolCalls !== false,
       onTimeout: () => {
-        this.dropThreadForJam(jamId);
         void this.interruptJamForTimeout(session, jamId);
       }
     });
@@ -52,15 +51,6 @@ export class ChatUseCase {
       : reason;
     this.options.nativeToolGuard?.block(jamId, blockReason);
     return context;
-  }
-  dropThreadForJam(jamId) {
-    const conversations = this.options.conversations;
-    if (!conversations || !jamId)
-      return;
-    for (const [key, entry] of [...conversations.entries]) {
-      if (entry.jamId === jamId)
-        conversations.dropIfCurrent(key, entry);
-    }
   }
   async interruptJamForTimeout(session, jamId) {
     try {
@@ -912,7 +902,16 @@ export class ChatUseCase {
       if (completedNormally || run.toolCallDetected) {
         finalizeThread();
       } else if (abandonThread) {
-        finalizeThread();
+        abandonThread = false;
+        if (reused && entry && !entry.dropped) {
+          run.needsProbe = true;
+          finalizeThread(false, true);
+        } else if (thread?.id && thread.primaryMachine?.kind === "device") {
+          run.needsProbe = true;
+          finalizeThread(false, true);
+        } else {
+          finalizeThread();
+        }
       } else if (reused && entry && !entry.dropped) {
         run.needsProbe = true;
         finalizeThread(false, true);

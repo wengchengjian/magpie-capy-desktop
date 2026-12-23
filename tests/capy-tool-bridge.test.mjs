@@ -18,6 +18,7 @@ import {
 } from "../src/capy/application/tool-bridge.mjs"
 import { JamSession } from "../src/capy/application/jam-session.mjs"
 import { ChatUseCase } from "../src/capy/application/chat.mjs"
+import { CapyError } from "../src/capy/domain/errors.mjs"
 import { ConversationRegistry } from "../src/capy/application/conversation.mjs"
 import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
 import { PromptToolBridge } from "../src/capy/application/tools.mjs"
@@ -663,7 +664,7 @@ test("ChatUseCase：tool_choice=none 时 hold 被拒绝，模型继续文本回�
   assert.equal(harness.guard.isBlocked(harness.calls.create[0].jamId), false)
 })
 
-test("ChatUseCase：工具等待超时后失败 pending、丢弃线程并 interrupt", async () => {
+test("ChatUseCase：工具等待超时后失败 pending、保留映射并 interrupt", async () => {
   const harness = chatHarness({
     onJam(toolBridge, jamId, calls) {
       return toolBridge.hold(jamId, {
@@ -674,11 +675,14 @@ test("ChatUseCase：工具等待超时后失败 pending、丢弃线程并 interr
       })
     },
   })
+  const session = sessionOf()
+  const tools = [bashTool]
+  const messages = [{ role: "user", content: "hi" }]
   const events = []
-  for await (const event of harness.chat.stream(sessionOf(), {
+  for await (const event of harness.chat.stream(session, {
     model: "m",
-    messages: [{ role: "user", content: "hi" }],
-    tools: [bashTool],
+    messages,
+    tools,
   }, { modelId: "m" })) {
     events.push(event)
   }
@@ -688,8 +692,68 @@ test("ChatUseCase：工具等待超时后失败 pending、丢弃线程并 interr
   harness.toolBridge.handleTimeout(jamId)
   assert.equal(harness.calls.responses.length, 1)
   assert.equal(harness.calls.responses[0].result.isError, true)
-  assert.equal(harness.conversations.entries.size, 0)
+  assert.equal(harness.conversations.entries.size, 1)
+  const kept = [...harness.conversations.entries.values()][0]
+  assert.equal(kept.jamId, jamId)
+  assert.equal(kept.needsProbe, true)
+  assert.equal(kept.heldTool, true)
   await sleep(20)
   assert.equal(harness.calls.interrupt.length, 1)
   assert.equal(harness.calls.interrupt[0], jamId)
+
+  harness.chat.options.app.getJam = async () => ({ id: jamId, status: "idle", runStatus: "failed" })
+  const callId = events[0].calls[0].id
+  const retry = []
+  for await (const event of harness.chat.stream(session, {
+    model: "m",
+    messages: [
+      ...messages,
+      { role: "assistant", content: "", toolCalls: [{ id: callId, name: "bash", arguments: JSON.stringify({ command: "ls" }) }] },
+      { role: "tool", toolCallId: callId, content: "late result" },
+    ],
+    tools,
+  }, { modelId: "m" })) {
+    retry.push(event)
+  }
+  assert.deepEqual(retry, [{ type: "delta", text: "done" }, { type: "done" }])
+  assert.equal(harness.calls.create.length, 1)
+  assert.equal(harness.calls.sendMessage.length, 1)
+  assert.equal(harness.calls.sendMessage[0].jamId, jamId)
+})
+
+test("ChatUseCase：原生工具回退后流报错保留映射，重试复用同一 jam", async () => {
+  const harness = chatHarness({
+    async* realtime(call) {
+      if (call === 1) {
+        yield { type: "native_tool", name: "wait", input: { ids: ["op:1"] } }
+        await sleep(200)
+        yield { type: "error", error: new CapyError("upstream_unavailable", "流中断") }
+        return
+      }
+      yield { type: "delta", text: "done" }
+      yield { type: "done" }
+    },
+  })
+  const session = sessionOf()
+  const tools = [bashTool]
+  const messages = [{ role: "user", content: "hi" }]
+  const first = []
+  for await (const event of harness.chat.stream(session, { model: "m", messages, tools }, { modelId: "m" }))
+    first.push(event)
+  assert.equal(first[0].type, "error")
+  assert.match(first[0].error.message, /流中断/u)
+  const jamId = harness.calls.create[0].jamId
+  assert.equal(harness.conversations.entries.size, 1)
+  const kept = [...harness.conversations.entries.values()][0]
+  assert.equal(kept.jamId, jamId)
+  assert.equal(kept.needsProbe, true)
+
+  harness.chat.options.app.getJam = async () => ({ id: jamId, status: "idle", runStatus: "failed" })
+  const retry = []
+  for await (const event of harness.chat.stream(session, { model: "m", messages, tools }, { modelId: "m" }))
+    retry.push(event)
+  assert.deepEqual(retry, [{ type: "delta", text: "done" }, { type: "done" }])
+  assert.equal(harness.calls.create.length, 1)
+  assert.equal(harness.calls.sendMessage.length, 1)
+  assert.equal(harness.calls.sendMessage[0].jamId, jamId)
 })

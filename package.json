@@ -1,6 +1,6 @@
 {
   "name": "magpie-capy-desktop",
-  "version": "0.3.17",
+  "version": "0.3.18",
   "description": "Capy AI provider plugin for magpie: reverse-engineered desktop protocol alignment, headless device tunnel, three login methods, native SSE, OpenAI Responses API, conversation thread reuse, image/PDF attachments, and zero npm runtime dependencies.",
   "type": "module",
   "main": "./index.mjs",
