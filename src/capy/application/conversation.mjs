@@ -339,8 +339,6 @@ export class ConversationRegistry {
       entry.dropped = true;
       this.entries.delete(key);
     }
-    if (entry.accountKey)
-      this.persistAccount(entry.accountKey);
   }
 
   bind(key, patch) {

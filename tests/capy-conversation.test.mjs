@@ -379,7 +379,7 @@ test("ChatUseCase：sendMessage 404 时回退新建线程", async () => {
   assert.equal(calls.send.length, 0);
 });
 
-test("ChatUseCase：带附件时不启用线程复用", async () => {
+test("ChatUseCase：中途带附件仍复用线程并把 files 传给 sendMessage", async () => {
   const { app, calls } = makeApp();
   const realtime = makeRealtime();
   const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
@@ -387,17 +387,46 @@ test("ChatUseCase：带附件时不启用线程复用", async () => {
   await collect(chat.stream(session, {
     model: "m",
     messages: [{ role: "user", content: "hi" }],
-  }, { modelId: "m", conversation: { sessionId: "s1" }, files: [{ fileId: "f1" }] }));
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 1);
+
+  const files = [{ fileId: "f1", name: "a.png", mediaType: "image/png", sizeBytes: 4 }];
   await collect(chat.stream(session, {
     model: "m",
     messages: [
       { role: "user", content: "hi" },
       { role: "assistant", content: "ok" },
-      { role: "user", content: "again" },
+      { role: "user", content: "看图 [图片: a.png]" },
     ],
-  }, { modelId: "m", conversation: { sessionId: "s1" } }));
-  assert.equal(calls.create.length, 2);
-  assert.equal(calls.send.length, 0);
+  }, { modelId: "m", conversation: { sessionId: "s1" }, files }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.deepEqual(calls.send[0].input.files, files);
+  assert.match(calls.send[0].input.text, /看图/u);
+  assert.match(calls.send[0].input.text, /\[图片: a\.png\]/u);
+});
+
+test("ChatUseCase：previous_response_id 带附件仍复用线程并发送 files", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "first" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, responseId: "resp_1" }));
+  const entry = conversations.getResponse("resp_1");
+  assert.ok(entry);
+
+  const files = [{ fileId: "f2", name: "b.pdf", mediaType: "application/pdf", sizeBytes: 8 }];
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "看附件 [附件: b.pdf]" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, reuseEntry: entry, deltaInput: true, responseId: "resp_2", files }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.deepEqual(calls.send[0].input.files, files);
+  assert.match(calls.send[0].input.text, /看附件/u);
 });
 
 test("ChatUseCase：Responses conversation id 的 deltaInput 只发送新输入", async () => {
@@ -564,4 +593,98 @@ test("ChatUseCase：waitForIdle 同时检查 status 与 runStatus，jamFailure �
   app.getJamEvents = async () => [{ kind: "error", payload: { code: "rate_limited", message: "slow" } }];
   const failure = await chat.jamFailure("jwt", "org_1", "jam_1");
   assert.equal(failure.kind, "rate_limited");
+  assert.equal(await chat.waitForIdle("jwt", "org_1", "jam_1"), false);
+
+  app.getJam = async () => ({ id: "jam_1", status: "idle", runStatus: "waiting" });
+  assert.equal(await chat.waitForIdle("jwt", "org_1", "jam_1"), false);
+
+  app.getJam = async () => ({ id: "jam_1", status: "done", runStatus: "done" });
+  assert.equal(await chat.waitForIdle("jwt", "org_1", "jam_1"), true);
+});
+
+test("ChatUseCase：realtime 不可用时不复用线程", async () => {
+  const { app, calls } = makeApp();
+  const base = makeRealtime();
+  const realtime = { ...base, isAvailable: () => false };
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 2);
+  assert.equal(calls.send.length, 0);
+});
+
+test("ChatUseCase：previous_response_id 线程忙时返回可重试错误，不新建线程", async () => {
+  const { app, calls } = makeApp();
+  const entry = {
+    key: "k",
+    jamId: "jam_old",
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    sentCount: 0,
+    prefixHash: "",
+    toolHash: "",
+    lastUsed: 1_700_000_000_000,
+  };
+  const conversations = {
+    async acquire() { return { entry, busy: true, release: () => {} }; },
+    get() { return undefined; },
+    bind() { return entry; },
+    bindIfCurrent() { return false; },
+    dropIfCurrent() { return false; },
+    bindResponse() {},
+  };
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await assert.rejects(() => collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", reuseEntry: entry, deltaInput: true, responseId: "resp_1" })), (error) => {
+    assert.equal(error.kind, "upstream_unavailable");
+    assert.equal(error.status, 503);
+    return true;
+  });
+  assert.equal(calls.send.length, 0);
+  assert.equal(calls.create.length, 0);
+});
+
+test("ChatUseCase：previous_response_id 线程失败时丢弃并返回 400，不新建线程", async () => {
+  const { app, calls } = makeApp();
+  const registry = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const entry = registry.bind("k", {
+    jamId: "jam_old",
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    sentCount: 0,
+    prefixHash: "",
+    toolHash: "",
+    needsProbe: true,
+    lastUsed: 1_700_000_000_000,
+  });
+  app.getJam = async () => ({ id: "jam_old", status: "idle", runStatus: "failed" });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations: registry });
+  await assert.rejects(() => collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", reuseEntry: entry, deltaInput: true, responseId: "resp_1" })), (error) => {
+    assert.equal(error.kind, "invalid_request");
+    assert.equal(error.status, 400);
+    return true;
+  });
+  assert.equal(calls.send.length, 0);
+  assert.equal(calls.create.length, 0);
+  assert.equal(registry.get("k"), undefined);
 });

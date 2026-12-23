@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.2.2` |
+| 当前版本 | `0.2.3` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -17,19 +17,19 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.2.2
+版本        0.2.3
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 47 个协议实现） |
-| `tests/` | 42 个 / 532 条（`node --test` 全过） |
+| `tests/` | 42 个 / 538 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.2.2）：
+已验证（0.2.3）：
 
-- `node --test`：532 通过 / 0 失败（42 个测试文件）；
+- `node --test`：538 通过 / 0 失败（42 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
 - `node scripts/check-error-codes.mjs .`：0 失败；
 - `node scripts/check-ua.mjs .`：0 失败 / 0 警告；
@@ -46,9 +46,9 @@
 - 真实 app API 校验：`POST /app/orgs/{orgId}/projects/{projectId}/jams` 接受 `device.workspace` 的 `linked` 与 `worktree` 形状（用不存在的模型触发 `ModelSelection.Rejected`，未创建线程）；无项目端点对 `linked` 工作区返回 `A thread without a project runs on a device in a new folder, not a linked one`；
 - 自动解析：用真实账号只读验证 `WorkspaceResolver`：`F:\project\tlbb-rewrite` 与子目录解析到 TLBB 项目 + 桌面端设备 + linked 工作区，`F:\project\magpie-capy` 按项目名解析到 magpie-capy 项目，未知目录返回空；`x-magpie-work-dir` 为 percent-encoded，已解码并支持 Windows `/mnt/<盘符>` 路径；
 - 工具桥：提示词明确要求模型只使用请求里的工具、不调用 Capy 内置工具；Capy 内置工具由服务端定义，插件无法从 API 禁用，可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性；
-- Responses API：`/responses` 非流式/流式/工具调用/未知 `previous_response_id` 路由测试通过；`parseResponsesRequest` 与 `encodeResponses*` 单测通过；`previous_response_id`/`conversation` 与附件同时出现时返回 400，避免静默丢失上下文；
-- 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、附件禁用复用、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
-- 0.2.2 新增能力（持久化线程/响应映射、客户端指纹、`runStatus` 空闲判断、`/message` 显式 null 载荷）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
+- Responses API：`/responses` 非流式/流式/工具调用/未知 `previous_response_id` 路由测试通过；`parseResponsesRequest` 与 `encodeResponses*` 单测通过；`previous_response_id`/`conversation` 带附件时继续复用线程并发送 `files`；线程忙返回 503、失效/失败返回 400，不静默新建线程；
+- 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、中途带附件复用并发送 `files`、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
+- 0.2.3 新增能力（附件复用、`waitForIdle` 失败/等待顺序修复、`previous_response_id` 占用/失效错误、realtime 不可用禁用复用、会话头/body 会话键扩展）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
 - 思考流：用真实账号只读连接 realtime 验证运行中的线程会持续发送 `reasoning-delta`，插件已转成 `reasoning_content`；`message_user` 的 `tool-input-delta` 与 `tool-call` 去重补齐最终文本。
 
 ## 三、下一步

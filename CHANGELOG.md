@@ -3,6 +3,17 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.3 — 2026-12-23
+
+**附件复用与线程复用边界修复**
+
+- 带图片/文件的请求不再强制新建线程：`/chat/completions` 与 `/responses`（含 `previous_response_id`、`conversation`）中途发附件时继续复用原 Capy 线程，上传后的 `files` 随 `sendMessage` 一起发送；0.2.1 的「Responses 会话复用带附件返回 400」限制已移除。
+- 修复 `waitForIdle` 在 `status=idle` 但 `runStatus=failed/waiting` 时误判为空闲的问题，并接受 `runStatus=done`；`previous_response_id` 复用前会先检查线程占用与空闲状态。
+- `previous_response_id` 线程忙时返回 503 `upstream_unavailable`（可重试），线程失效/失败时返回 400 `invalid_request` 并提示重发完整对话历史，不再静默新建线程导致上下文丢失；`conversation` 复用失败同样返回明确错误。
+- realtime 不可用（`RealtimeClient.isAvailable()` 为 false 或缺少 WebSocket）时禁用线程复用，避免复用请求反复失败；缺少 WebSocket 会标记 60 秒退避。
+- 会话头补充 `x-capy-session`、`x-opencode-session`、`session-id`、`session_id`、`x-conversation-id`、`conversation-id`、`x-multi-turn-session-id`、`x-litellm-session-id`、`x-tfy-conversation-id`；`/chat/completions` 也支持 body 的 `conversation`/`conversation_id`/`session_id`/`prompt_cache_key`/`metadata` 会话键。
+- 线程复用 `release` 不再每次同步写持久化文件，减少请求结束时的磁盘写入。
+
 ## 0.2.2 — 2026-12-23
 
 **线程复用持久化与参考实现对齐**

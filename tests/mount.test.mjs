@@ -37,6 +37,26 @@ test("requestHeader/decodeHeaderPath：读取并解码 x-magpie-work-dir", () =>
   assert.equal(_internal.decodeHeaderPath(""), "")
 })
 
+test("conversationOf：读取 x-capy-session / x-opencode-session / 通用会话头", () => {
+  const route = "/v1/chat/completions"
+  const capy = _internal.conversationOf(new Request("http://example.test/v1/chat/completions", {
+    headers: { "x-capy-session": "capy_sess_1", "user-agent": "client-a" },
+  }), {}, route)
+  assert.equal(capy.sessionId, "capy_sess_1")
+  assert.equal(capy.declared, true)
+  assert.match(capy.clientFingerprint, /client-a/u)
+
+  const opencode = _internal.conversationOf("http://example.test/v1/chat/completions", {
+    headers: { "x-opencode-session": "oc_sess_1" },
+  }, route)
+  assert.equal(opencode.sessionId, "oc_sess_1")
+
+  const generic = _internal.conversationOf("http://example.test/v1/chat/completions", {
+    headers: { "x-conversation-id": "conv_header_1" },
+  }, route)
+  assert.equal(generic.sessionId, "conv_header_1")
+})
+
 test("入口只导出一个函数（插件工厂）", () => {
   const functions = Object.entries(entry)
     .filter(([, value]) => typeof value === "function")

@@ -63,6 +63,9 @@ test("parseChatRequest：校验 messages/model，解析 reasoning、tools 与多
   assert.throws(() => parseChatRequest({ model: "m", messages: [] }), /messages 为空/)
   assert.throws(() => parseChatRequest({ messages: [{ role: "user", content: "hi" }] }), /缺少 model/)
   assert.throws(() => parseChatRequest({ model: "m", messages: [{ role: "nope", content: "x" }] }), /不支持的 role/)
+  assert.equal(parseChatRequest({ model: "m", messages: [{ role: "user", content: "hi" }], conversation_id: "conv_1" }).conversationId, "conv_1")
+  assert.equal(parseChatRequest({ model: "m", messages: [{ role: "user", content: "hi" }], prompt_cache_key: "cache_1" }).conversationId, "cache_1")
+  assert.equal(parseChatRequest({ model: "m", messages: [{ role: "user", content: "hi" }], metadata: { session_id: "meta_1" } }).conversationId, "meta_1")
 })
 
 test("encodeCompletion / encodeModelList / 工具调用响应形状", async () => {

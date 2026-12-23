@@ -199,6 +199,10 @@ export class RealtimeClient {
     this.settleMs = Math.max(1, options.settleMs ?? SETTLE_MS);
   }
 
+  isAvailable() {
+    return Date.now() >= this.unavailableUntil;
+  }
+
   async* stream(options) {
     const { token, refreshToken, jamId, signal } = options;
     const scopes = Array.isArray(options.scopes)
@@ -206,11 +210,13 @@ export class RealtimeClient {
       : [];
     if (scopes.length === 0)
       scopes.push(`jam:${jamId}`);
-    if (Date.now() < this.unavailableUntil)
+    if (!this.isAvailable())
       throw new RealtimeUnavailableError("Capy 实时连接暂时不可用");
     const Impl = this.WebSocketImpl;
-    if (typeof Impl !== "function")
+    if (typeof Impl !== "function") {
+      this.noteUnavailable();
       throw new RealtimeUnavailableError("当前运行时没有 WebSocket");
+    }
     let ws;
     try {
       ws = new Impl(this.url, {

@@ -222,3 +222,13 @@ test("RealtimeClient：abort 信号以 AbortError 结束", async () => {
   controller.abort()
   await assert.rejects(() => pending, (error) => error instanceof DOMException && error.name === "AbortError")
 })
+
+test("RealtimeClient：缺少 WebSocket 时标记不可用，isAvailable 变 false", async () => {
+  const client = new RealtimeClient({ WebSocketImpl: false })
+  assert.equal(client.isAvailable(), true)
+  await assert.rejects(
+    () => client.stream({ token: "jwt", jamId: "jam_1" }).next(),
+    (error) => error instanceof RealtimeUnavailableError,
+  )
+  assert.equal(client.isAvailable(), false)
+})

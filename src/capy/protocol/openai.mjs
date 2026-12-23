@@ -13,13 +13,30 @@ export function parseChatRequest(body) {
     throw invalid("缺少 model");
   const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
   const reasoningEffort = typeof body.reasoning_effort === "string" ? body.reasoning_effort : typeof reasoning.effort === "string" ? reasoning.effort : undefined;
+  const metadata = isRecord(body.metadata) ? body.metadata : {};
+  const conversation = typeof body.conversation === "string"
+    ? body.conversation
+    : isRecord(body.conversation) && typeof body.conversation.id === "string"
+      ? body.conversation.id
+      : "";
+  const conversationId = conversation
+    || (typeof body.conversation_id === "string" ? body.conversation_id : "")
+    || (typeof body.conversationId === "string" ? body.conversationId : "")
+    || (typeof body.session_id === "string" ? body.session_id : "")
+    || (typeof body.sessionId === "string" ? body.sessionId : "")
+    || (typeof body.prompt_cache_key === "string" ? body.prompt_cache_key : "")
+    || (typeof metadata.conversation_id === "string" ? metadata.conversation_id : "")
+    || (typeof metadata.conversationId === "string" ? metadata.conversationId : "")
+    || (typeof metadata.session_id === "string" ? metadata.session_id : "")
+    || (typeof metadata.sessionId === "string" ? metadata.sessionId : "");
   return {
     model,
     messages,
     stream: body.stream === true || body.stream === 1 || body.stream === "1" || body.stream === "true",
     ...reasoningEffort ? { reasoningEffort } : {},
     ...Array.isArray(body.tools) ? { tools: body.tools.map(parseTool) } : {},
-    ...body.tool_choice === undefined ? {} : { toolChoice: body.tool_choice }
+    ...body.tool_choice === undefined ? {} : { toolChoice: body.tool_choice },
+    ...conversationId ? { conversationId } : {}
   };
 }
 function parseMessage(value) {

@@ -212,6 +212,7 @@ function conversationOf(input, init, route = "") {
     return { clientFingerprint, sessionId: magpieSession, subagentId: magpieSubagent, parentSubagentId: magpieParent, declared: true }
   const opencodeParent = requestHeader(input, init, "x-opencode-parent-session-id").trim()
   const opencodeSession = requestHeader(input, init, "x-opencode-session-id").trim()
+    || requestHeader(input, init, "x-opencode-session").trim()
   if (opencodeParent)
     return { clientFingerprint, sessionId: opencodeParent, subagentId: opencodeSession, parentSubagentId: "", declared: true }
   if (opencodeSession)
@@ -226,8 +227,16 @@ function conversationOf(input, init, route = "") {
       declared: true,
     }
   const generic = requestHeader(input, init, "x-magpie-conversation").trim()
+    || requestHeader(input, init, "x-capy-session").trim()
     || requestHeader(input, init, "x-session-id").trim()
     || requestHeader(input, init, "x-session-affinity").trim()
+    || requestHeader(input, init, "session-id").trim()
+    || requestHeader(input, init, "session_id").trim()
+    || requestHeader(input, init, "x-conversation-id").trim()
+    || requestHeader(input, init, "conversation-id").trim()
+    || requestHeader(input, init, "x-multi-turn-session-id").trim()
+    || requestHeader(input, init, "x-litellm-session-id").trim()
+    || requestHeader(input, init, "x-tfy-conversation-id").trim()
   return { clientFingerprint, sessionId: generic, subagentId: "", parentSubagentId: "", declared: Boolean(generic) }
 }
 
@@ -625,8 +634,6 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               const files = prepared.attachments.length > 0
                 ? await publicApi.uploadFiles(session.accessToken, prepared.attachments, signal)
                 : []
-              if (isResponses && (requestBody.previousResponseId || requestBody.conversationId) && files.length > 0)
-                return encodeErrorResponse(new CapyError("invalid_request", "Responses 会话复用暂不支持带附件的请求"))
               const conversation = conversationOf(input, init, route)
               const responseId = isResponses ? `resp_${ids.ulid()}` : ""
               const previousEntry = isResponses && requestBody.previousResponseId
@@ -646,7 +653,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   ...(reasoningMode ? { reasoningMode } : {}),
                   ...(files.length > 0 ? { files } : {}),
                   ...(workDir ? { workDir } : {}),
-                  conversation: isResponses && requestBody.conversationId
+                  conversation: requestBody.conversationId
                     ? { ...conversation, conversationId: requestBody.conversationId }
                     : conversation,
                   ...(previousEntry ? { reuseEntry: previousEntry } : {}),
@@ -825,5 +832,6 @@ export const _internal = {
   isAuthError,
   encodeErrorResponse,
   requestHeader,
+  conversationOf,
   decodeHeaderPath,
 }

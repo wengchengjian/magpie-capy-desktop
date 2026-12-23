@@ -38,15 +38,28 @@ export class ChatUseCase {
     const modelId = run.modelId ?? request.model;
     const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
     const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
+    const realtimeClient = this.options.realtime;
+    const realtimeAvailable = Boolean(realtimeClient)
+      && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable());
     const reuseAllowed = Boolean(
       this.options.conversations
       && this.options.reuseEnabled !== false
-      && this.options.realtime
-      && !(run.files && run.files.length > 0)
+      && realtimeAvailable
     );
+    const hadReuseEntry = Boolean(run.reuseEntry);
     let reuseEntry = run.reuseEntry;
-    if (reuseEntry && (!reuseAllowed || reuseEntry.accountKey !== account || reuseEntry.orgId !== session.orgId))
+    if (reuseEntry && (!reuseAllowed || reuseEntry.accountKey !== account || reuseEntry.orgId !== session.orgId || !reuseEntry.jamId || reuseEntry.dropped))
       reuseEntry = undefined;
+    if (hadReuseEntry && !reuseEntry) {
+      if (!reuseAllowed) {
+        if (this.options.reuseEnabled === false)
+          throw new CapyError("invalid_request", "线程复用已关闭，请重发完整对话历史");
+        if (!realtimeAvailable)
+          throw new CapyError("upstream_unavailable", "Responses 会话复用需要实时通道，当前不可用");
+        throw new CapyError("invalid_request", "线程复用当前不可用，请重发完整对话历史");
+      }
+      throw new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
+    }
 
     let target;
     let targetKey;
@@ -64,6 +77,7 @@ export class ChatUseCase {
     let prefixHash = "";
     let release = () => {};
     let startGeneration = 0;
+    let reuseFailure = null;
 
     if (reuseEntry) {
       target = reuseEntry.target;
@@ -74,13 +88,57 @@ export class ChatUseCase {
       projectId = target?.projectId;
       workspace = target?.workspace;
       key = reuseEntry.key ?? run.conversationKey ?? "";
-      entry = reuseEntry;
-      reused = true;
-      deltaMessages = request.messages;
-      sentCount = 0;
-      if (entry.needsProbe === true || this.options.clock.now() - entry.lastUsed > STALE_PROBE_MS)
-        await this.waitForIdle(jwt, session.orgId, entry.jamId, run.signal, session.clientId);
-    } else {
+      if (key && this.options.conversations) {
+        acquired = await this.options.conversations.acquire(key, { waitMs: 1500 });
+        release = acquired.release;
+        startGeneration = acquired.entry?.generation ?? 0;
+        if (acquired.busy) {
+          reuseFailure = new CapyError("upstream_unavailable", "会话正在处理中，请稍后重试");
+          release();
+          release = () => {};
+          acquired = null;
+          reuseEntry = undefined;
+        } else if (acquired.entry !== reuseEntry || reuseEntry.dropped) {
+          reuseFailure = new CapyError("invalid_request", "previous_response_id 对应的线程已失效，请重发完整对话历史");
+          release();
+          release = () => {};
+          acquired = null;
+          reuseEntry = undefined;
+        }
+      }
+      if (reuseEntry) {
+        let alive = true;
+        if (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS)
+          alive = await this.waitForIdle(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
+        if (alive) {
+          entry = reuseEntry;
+          reused = true;
+          deltaMessages = request.messages;
+          sentCount = 0;
+        } else {
+          reuseFailure = new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
+          if (key)
+            this.options.conversations?.dropIfCurrent(key, reuseEntry);
+          else
+            reuseEntry.dropped = true;
+          release();
+          release = () => {};
+          acquired = null;
+          reuseEntry = undefined;
+        }
+      }
+    }
+    if (hadReuseEntry && !reuseEntry)
+      throw reuseFailure ?? new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
+    if (!reuseEntry) {
+      const deltaConversation = run.deltaInput === true && Boolean(run.conversation?.conversationId);
+      if (deltaConversation && !reuseAllowed) {
+        if (this.options.reuseEnabled === false)
+          throw new CapyError("invalid_request", "线程复用已关闭，请重发完整对话历史");
+        if (!realtimeAvailable)
+          throw new CapyError("upstream_unavailable", "Responses 会话复用需要实时通道，当前不可用");
+        throw new CapyError("invalid_request", "线程复用当前不可用，请重发完整对话历史");
+      }
       target = await this.resolveTarget(session, jwt, run);
       targetKey = targetKeyOf(target);
       const targetDeviceId = target?.deviceId;
@@ -102,7 +160,14 @@ export class ChatUseCase {
           acquired = await this.options.conversations.acquire(key, { waitMs: 1500 });
           release = acquired.release;
           startGeneration = acquired.entry?.generation ?? 0;
-          if (!acquired.busy && acquired.entry?.jamId) {
+          if (acquired.busy) {
+            if (deltaConversation) {
+              reuseFailure = new CapyError("upstream_unavailable", "会话正在处理中，请稍后重试");
+              release();
+              release = () => {};
+              acquired = null;
+            }
+          } else if (acquired.entry?.jamId) {
             const candidate = acquired.entry;
             const valid = candidate.accountKey === account
               && candidate.orgId === session.orgId
@@ -122,13 +187,27 @@ export class ChatUseCase {
                 prefixHash = run.deltaInput ? "" : candidate.prefixHash;
               } else {
                 this.options.conversations.drop(key);
+                if (deltaConversation) {
+                  reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
+                  release();
+                  release = () => {};
+                  acquired = null;
+                }
               }
             } else {
               this.options.conversations.drop(key);
+              if (deltaConversation) {
+                reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
+                release();
+                release = () => {};
+                acquired = null;
+              }
             }
           }
         }
       }
+      if (reuseFailure)
+        throw reuseFailure;
     }
 
     try {
@@ -147,6 +226,10 @@ export class ChatUseCase {
           entry = null;
         }
       } else if (deltaMessages.length === 0) {
+        if (run.reuseEntry)
+          throw new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
+        if (run.deltaInput && run.conversation?.conversationId)
+          throw new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
         reused = false;
         entry = null;
       } else if ((request.tools ?? []).length > 0) {
@@ -184,6 +267,10 @@ export class ChatUseCase {
           release = () => {};
           reused = false;
           entry = null;
+          if (run.reuseEntry)
+            throw new CapyError("invalid_request", "previous_response_id 对应的线程已不存在，请重发完整对话历史");
+          if (run.deltaInput && run.conversation?.conversationId)
+            throw new CapyError("invalid_request", "conversation 对应的线程已不存在，请重发完整对话历史");
           prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
         } else {
           throw error;
@@ -441,10 +528,11 @@ export class ChatUseCase {
       const detail = await this.options.app.getJam(jwt, orgId, jamId, signal, clientId).catch(() => null);
       const status = String(detail?.status ?? "").toLowerCase();
       const runStatus = String(detail?.runStatus ?? "").toLowerCase();
-      if ((status === "idle" || runStatus === "idle") && status !== "working" && runStatus !== "running" && runStatus !== "working")
-        return true;
       if (!detail || status === "failed" || status === "waiting" || runStatus === "failed" || runStatus === "waiting")
         return false;
+      const idle = (value) => value === "idle" || value === "done";
+      if ((idle(status) || idle(runStatus)) && status !== "working" && runStatus !== "running" && runStatus !== "working")
+        return true;
       if (attempt < 9)
         await new Promise((resolve) => setTimeout(resolve, 200));
     }
