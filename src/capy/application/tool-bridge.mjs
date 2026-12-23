@@ -520,7 +520,6 @@ export class ToolBridgeHub {
         return;
       this.emitHeld(context, { type: "held_tool", calls });
     }, this.batchMs);
-    context.batchTimer.unref?.();
   }
   flushHeld(jamId) {
     const context = this.contexts.get(jamId);
