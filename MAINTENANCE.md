@@ -37,8 +37,8 @@
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
 - `npm pack --dry-run`：168 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- npm 发布：`magpie-capy-desktop@0.2.9` 已发布（dist.shasum `cb6e61613dcb1ca702ab78f1b3d86efce60e45d2`；`latest` 已指向 `0.2.9`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；`0.2.8` 的 dist.shasum 为 `fe1b1340ffe8e78d65aac5e0bf561f4fa48226b4`；`0.2.7` 的 dist.shasum 为 `ecfb60467328bf0cb7b6a6182dd03d6f0e147af8`；
-- GitHub Release `v0.2.9` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.9；`v0.2.8`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.8；`v0.2.7`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.7；
+- npm 发布：`magpie-capy-desktop@0.2.10` 已发布（dist.shasum `ecd9b94355fc80f570ed86ca82ef291310c73c2c`；`latest` 已指向 `0.2.10`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；`0.2.9` 的 dist.shasum 为 `cb6e61613dcb1ca702ab78f1b3d86efce60e45d2`；`0.2.8` 的 dist.shasum 为 `fe1b1340ffe8e78d65aac5e0bf561f4fa48226b4`；`0.2.7` 的 dist.shasum 为 `ecfb60467328bf0cb7b6a6182dd03d6f0e147af8`；
+- GitHub Release `v0.2.10` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.10；`v0.2.9`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.9；`v0.2.8`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.8；`v0.2.7`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.7；
 - `node scripts/check-maintenance.mjs`：8 通过 / 0 警告 / 0 失败；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
