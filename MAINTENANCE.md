@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.2.9` |
+| 当前版本 | `0.2.10` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -17,7 +17,7 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.2.9
+版本        0.2.10
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
@@ -27,7 +27,7 @@
 | `tests/` | 42 个 / 572 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.2.9）：
+已验证（0.2.10）：
 
 - `node --test`：572 通过 / 0 失败（42 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
@@ -50,6 +50,7 @@
 - 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、中途带附件复用并发送 `files`、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
 - 0.2.3 新增能力（附件复用、`waitForIdle` 失败/等待顺序修复、`previous_response_id` 占用/失效错误、realtime 不可用禁用复用、会话头/body 会话键扩展）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
 - 0.2.4：机器工具默认改为 `full`（默认启用 `bash` 等全部特性）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部禁用；离线单测通过。
+- 0.2.10：非流式原生工具调用修复——`sniffToolPrefix` 直接识别 `tool` 事件并返回 `{ kind: "tool", calls }`，非流式 `/chat/completions` 与 `/responses` 也能正确返回 `tool_calls` / `function_call`。
 - 0.2.9：原生工具调用与思考拼接修复——realtime 识别非 `message_user` 的 `tool-call` 为 `native_tool`，不再触发思考回落；`execute` 转成客户端 `execute`（`tools.capy.bash`/`shell` → `tools.shell`，其余 `tools.capy.*` → `tools.*`），`read`/`edit`/`write`/`bash` 等转成客户端 `execute` 代码；转换后立即 `interrupt` 线程并丢弃复用绑定；工具桥期间 `NativeToolGuard` 拒绝原生机器工具；连续 5 次原生工具调用中止并报错。
 - 0.2.8：取消与孤立线程修复——`chat.stream` 收尾改用独立 5 秒超时信号调用 `interruptJam`，不再用已中止的 `run.signal`；请求中止/响应流取消立即取消当前线程；线程创建后若信号已中止立即 `interrupt` 并抛 `AbortError`；`onThread` 记住取消标记，覆盖 `createJam` 返回前已取消的竞态。
 - 0.2.7：思考循环与空回复修复——realtime 只有 `reasoning` 后收到 `empty reply`（或 `done`/`failed`）时把思考文本作为正文回落输出，避免 opencode 反复重试；工具提示词禁止直接调用 Capy 内置工具（`message_user` 除外），避免模型在原生工具与客户端 JSON 信封之间反复思考；回落正文带 `fallback` 标记，工具嗅探不误判；错误回落时线程标记 `needsProbe`。

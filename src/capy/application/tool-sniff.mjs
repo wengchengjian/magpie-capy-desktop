@@ -112,6 +112,16 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
         return asText();
       continue;
     }
+    if (event.type === "tool") {
+      const calls = Array.isArray(event.calls) ? event.calls : [];
+      if (calls.length > 0) {
+        try {
+          onTool?.({ text: "", calls });
+        } catch {}
+        await closeQuietly(iterator);
+        return { kind: "tool", text: "", calls };
+      }
+    }
     return asText();
   }
 }

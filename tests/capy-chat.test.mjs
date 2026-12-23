@@ -273,6 +273,13 @@ test("sniffToolPrefix：文本流直接透传，工具 JSON 流识别为 tool", 
   for await (const event of reasoningText.events) reasoningEvents.push(event)
   assert.deepEqual(reasoningEvents[0], { type: "reasoning", text: "先想" })
   assert.deepEqual(reasoningEvents[1], { type: "delta", text: "答案" })
+
+  const directTool = await sniffToolPrefix(eventsOf([
+    { type: "reasoning", text: "先想" },
+    { type: "tool", calls: [{ name: "execute", arguments: '{"code":"return 1"}' }] },
+  ]), ["execute"])
+  assert.equal(directTool.kind, "tool")
+  assert.deepEqual(directTool.calls, [{ name: "execute", arguments: '{"code":"return 1"}' }])
 })
 
 test("sniffToolStream：reasoning 立即产出，不等正文", async () => {

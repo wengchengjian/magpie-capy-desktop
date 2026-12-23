@@ -3,6 +3,12 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.10 — 2026-12-23
+
+**非流式原生工具调用修复**
+
+- 修复非流式请求（`stream: false`）里原生工具转换出的 `tool` 事件被 `sniffToolPrefix` 当成普通文本的问题：现在 `sniffToolPrefix` 直接识别 `tool` 事件并返回 `{ kind: "tool", calls }`，非流式 `/chat/completions` 与 `/responses` 也能正确返回 `tool_calls` / `function_call`。
+
 ## 0.2.9 — 2026-12-23
 
 **原生工具调用与思考拼接修复**
