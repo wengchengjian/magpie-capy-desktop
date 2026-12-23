@@ -189,6 +189,7 @@ export class RealtimeClient {
   pingIntervalMs;
   pongTimeoutMs;
   settleMs;
+  nativeToolSettleMs;
   unavailableUntil = 0;
   constructor(options = {}) {
     this.WebSocketImpl = options.WebSocketImpl ?? globalThis.WebSocket;
@@ -197,6 +198,7 @@ export class RealtimeClient {
     this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? PING_INTERVAL_MS);
     this.pongTimeoutMs = Math.max(100, options.pongTimeoutMs ?? PONG_TIMEOUT_MS);
     this.settleMs = Math.max(1, options.settleMs ?? SETTLE_MS);
+    this.nativeToolSettleMs = Math.max(1, options.nativeToolSettleMs ?? 30000);
   }
 
   isAvailable() {
@@ -239,6 +241,7 @@ export class RealtimeClient {
     let emitted = false;
     let emittedText = "";
     let finalMessageSeen = false;
+    let nativeToolPending = false;
     const messageInputs = new Map();
     let settled = false;
     let lastToken = token;
@@ -345,7 +348,7 @@ export class RealtimeClient {
         settleTimer = null;
       }
     };
-    const scheduleSettle = () => {
+    const scheduleSettle = (delay = this.settleMs) => {
       if (settleTimer !== null || closed)
         return;
       settleTimer = setTimeout(() => {
@@ -353,7 +356,7 @@ export class RealtimeClient {
         if (closed)
           return;
         finish({ type: "done" });
-      }, this.settleMs);
+      }, delay);
       settleTimer.unref?.();
     };
     const scheduleAuth = (currentToken) => {
@@ -458,8 +461,13 @@ export class RealtimeClient {
           emitReasoning(event.text);
           return;
         }
-        if (event.type === "tool-input-start" && event.name === "message_user") {
-          messageInputs.set(String(event.id ?? ""), "");
+        if (event.type === "tool-input-start") {
+          if (event.name === "message_user") {
+            messageInputs.set(String(event.id ?? ""), "");
+            return;
+          }
+          if (typeof event.name === "string" && event.name)
+            nativeToolPending = true;
           return;
         }
         if (event.type === "tool-input-delta" && (event.name === "message_user" || messageInputs.has(String(event.id ?? "")))) {
@@ -473,12 +481,20 @@ export class RealtimeClient {
           }
           return;
         }
-        if (event.type === "tool-call" && event.name === "message_user") {
-          messageInputs.delete(String(event.id ?? ""));
-          const input = messageUserInput(event.input);
-          if (input && input.state === "final" && typeof input.text === "string" && input.text) {
-            emitFinalText(input.text);
-            finalMessageSeen = true;
+        if (event.type === "tool-call") {
+          if (event.name === "message_user") {
+            messageInputs.delete(String(event.id ?? ""));
+            const input = messageUserInput(event.input);
+            if (input && input.state === "final" && typeof input.text === "string" && input.text) {
+              emitFinalText(input.text);
+              finalMessageSeen = true;
+            }
+            return;
+          }
+          const name = typeof event.name === "string" ? event.name : "";
+          if (name) {
+            nativeToolPending = true;
+            push({ type: "native_tool", name, input: event.input });
           }
           return;
         }
@@ -511,13 +527,19 @@ export class RealtimeClient {
           return;
         }
         if (delta.outcome === "settled") {
-          settled = true;
-          scheduleSettle();
+          if (nativeToolPending) {
+            scheduleSettle(this.nativeToolSettleMs);
+          } else {
+            settled = true;
+            scheduleSettle();
+          }
         }
         return;
       }
-      if (type === "turn-start" || type === "run-start")
+      if (type === "turn-start" || type === "run-start") {
+        nativeToolPending = false;
         clearSettle();
+      }
     };
     const handleMessage = (raw) => {
       let frame;

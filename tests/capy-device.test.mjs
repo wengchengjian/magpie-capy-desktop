@@ -34,6 +34,7 @@ import {
   resolveMachineRoot,
 } from "../src/capy/adapters/capy/machine-path.mjs"
 import { machineResult } from "../src/capy/adapters/capy/device-tunnel.mjs"
+import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
 import { UA } from "../src/capy/adapters/capy/client-version.mjs"
 
 class FakeWebSocket {
@@ -188,6 +189,52 @@ test("machineResult：worktree_ensure/read/write/edit/file_read/file_write 与�
     const list = await machineResult("worktree_list", {}, { base, root, capability: "files" })
     assert.equal(list.status, "succeeded")
     assert.ok(list.result.entries.some((entry) => entry.name === "repo"))
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test("machineResult：nativeToolGuard 命中的 jam 拒绝所有机器工具并返回 JSON 信封提示", async () => {
+  const base = tempDir()
+  try {
+    const guard = new NativeToolGuard()
+    const reason = "Capy 内置工具在本轮已禁用；请只回复 JSON 信封。"
+    guard.block("jam_1", reason)
+    const blocked = await machineResult("bash", { command: "echo hi" }, {
+      base,
+      root: base,
+      capability: "full",
+      jamId: "jam_1",
+      nativeToolGuard: guard,
+    })
+    assert.equal(blocked.status, "failed")
+    assert.equal(blocked.error.code, "MachineServer.Unavailable")
+    assert.equal(blocked.error.message, reason)
+    const other = await machineResult("worktree_list", {}, {
+      base,
+      root: base,
+      capability: "files",
+      jamId: "jam_2",
+      nativeToolGuard: guard,
+    })
+    assert.equal(other.status, "succeeded")
+    const workspaceSetup = await machineResult("worktree_list", {}, {
+      base,
+      root: base,
+      capability: "files",
+      jamId: "jam_1",
+      nativeToolGuard: guard,
+    })
+    assert.equal(workspaceSetup.status, "succeeded")
+    guard.unblock("jam_1")
+    const allowed = await machineResult("write", { path: "allowed.txt", content: "ok" }, {
+      base,
+      root: base,
+      capability: "files",
+      jamId: "jam_1",
+      nativeToolGuard: guard,
+    })
+    assert.equal(allowed.status, "succeeded")
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

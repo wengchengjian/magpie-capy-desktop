@@ -38,6 +38,12 @@ export class ChatUseCase {
     const modelId = run.modelId ?? request.model;
     const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
     const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
+    const clientToolNames = new Set((request.tools ?? []).map((tool) => tool?.function?.name).filter((name) => typeof name === "string" && name));
+    const toolBridge = clientToolNames.size > 0;
+    const nativeToolGuard = this.options.nativeToolGuard;
+    const nativeToolBlockReason = toolBridge
+      ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${[...clientToolNames].join(", ")}），必须通过 JSON 信封调用它们。不要调用 execute/read/write/edit/bash/wait 等 Capy 原生工具。请只回复一个 JSON 对象：{"tool_calls":[{"name":"<客户端工具名>","arguments":{...}}]}。`
+      : "";
     const realtimeClient = this.options.realtime;
     const realtimeAvailable = Boolean(realtimeClient)
       && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable());
@@ -236,6 +242,8 @@ export class ChatUseCase {
         prompt = buildDeltaPrompt(deltaMessages, 0);
         if (toolInstruction && toolHash !== entry.toolHash)
           prompt += `\n\n${toolInstruction}`;
+        else if (toolInstruction)
+          prompt += `\n\n提醒：Capy 原生工具已禁用；请只用 JSON 信封 {"tool_calls":[...]} 调用客户端工具。`;
       } else {
         prompt = deltaText();
       }
@@ -248,6 +256,10 @@ export class ChatUseCase {
 
     let thread;
     if (reused) {
+      if (toolBridge)
+        nativeToolGuard?.block(entry.jamId, nativeToolBlockReason);
+      else
+        nativeToolGuard?.unblock(entry.jamId);
       try {
         await this.options.app.sendMessage(jwt, session.orgId, entry.jamId, {
           text: prompt,
@@ -258,6 +270,8 @@ export class ChatUseCase {
         }, run.signal, session.clientId);
         thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
       } catch (error) {
+        if (toolBridge)
+          nativeToolGuard?.unblock(entry.jamId);
         if (isReusableThreadError(error)) {
           if (key)
             this.options.conversations?.dropIfCurrent(key, entry);
@@ -281,21 +295,29 @@ export class ChatUseCase {
       const create = async (promptVariant) => {
         const requestId = this.options.ids.ulid();
         const jamId = `jam_${this.options.ids.ulid()}`;
+        if (toolBridge)
+          nativeToolGuard?.block(jamId, nativeToolBlockReason);
         if (useHeadless && workspace?.kind === "linked" && workspace.root)
           this.options.device.bindWorkspace?.(session, jamId, workspace.root);
-        return await this.options.app.createJam(jwt, session.orgId, {
-          jamId,
-          requestId,
-          clientKey: requestId,
-          message: prompt,
-          modelId,
-          deviceId,
-          ...projectId ? { projectId } : {},
-          ...workspace ? { workspace } : {},
-          ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
-          ...run.files && run.files.length > 0 ? { files: run.files } : {},
-          ...promptVariant ? { promptVariant } : {}
-        }, run.signal, session.clientId);
+        try {
+          return await this.options.app.createJam(jwt, session.orgId, {
+            jamId,
+            requestId,
+            clientKey: requestId,
+            message: prompt,
+            modelId,
+            deviceId,
+            ...projectId ? { projectId } : {},
+            ...workspace ? { workspace } : {},
+            ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
+            ...run.files && run.files.length > 0 ? { files: run.files } : {},
+            ...promptVariant ? { promptVariant } : {}
+          }, run.signal, session.clientId);
+        } catch (error) {
+          if (toolBridge)
+            nativeToolGuard?.unblock(jamId);
+          throw error;
+        }
       };
       try {
         thread = await create(run.promptVariant);
@@ -370,10 +392,21 @@ export class ChatUseCase {
       }
     }
     let finalized = false;
+    let abandonThread = false;
     const finalizeThread = () => {
       if (finalized)
         return;
       finalized = true;
+      if (abandonThread) {
+        if (reused && entry && !entry.dropped) {
+          if (key)
+            this.options.conversations?.dropIfCurrent(key, entry);
+          else
+            entry.dropped = true;
+        }
+        release();
+        return;
+      }
       const now = this.options.clock.now();
       let boundEntry = null;
       if (reused && entry && !entry.dropped) {
@@ -421,13 +454,27 @@ export class ChatUseCase {
       release();
     };
     let completedNormally = false;
+    let guardSticky = false;
     try {
       if (realtime) {
         let emitted = false;
         let emittedText = false;
         let reasoningText = "";
+        let nativeToolSeen = false;
+        let nativeToolCount = 0;
+        const interruptThread = async () => {
+          try {
+            const interruptSignal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+              ? AbortSignal.timeout(5000)
+              : undefined;
+            await this.options.app.interruptJam(jwt, session.orgId, thread.id, interruptSignal, session.clientId);
+            return true;
+          } catch {
+            return false;
+          }
+        };
         const promoteReasoning = () => {
-          if (emittedText || !reasoningText)
+          if (nativeToolSeen || emittedText || !reasoningText)
             return false;
           emittedText = true;
           return true;
@@ -458,6 +505,30 @@ export class ChatUseCase {
             }
           })();
           for await (const event of events) {
+            if (event.type === "native_tool") {
+              nativeToolSeen = true;
+              nativeToolCount += 1;
+              run.needsProbe = true;
+              abandonThread = true;
+              const call = nativeToolCallOf(event.name, event.input, clientToolNames);
+              if (call) {
+                if (!await interruptThread())
+                  guardSticky = true;
+                completedNormally = true;
+                finalizeThread();
+                yield { type: "tool", calls: [call] };
+                return;
+              }
+              if (nativeToolCount > NATIVE_TOOL_LIMIT) {
+                if (!await interruptThread())
+                  guardSticky = true;
+                completedNormally = true;
+                finalizeThread();
+                yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
+                return;
+              }
+              continue;
+            }
             if (event.type === "reasoning") {
               emitted = true;
               reasoningText += event.text;
@@ -475,6 +546,10 @@ export class ChatUseCase {
                 break;
               if (promoteReasoning()) {
                 yield* finishWithReasoning();
+                return;
+              }
+              if (nativeToolSeen && !emittedText) {
+                yield { type: "error", error: new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文") };
                 return;
               }
               completedNormally = true;
@@ -509,6 +584,10 @@ export class ChatUseCase {
           if (emitted) {
             if (promoteReasoning()) {
               yield* finishWithReasoning();
+              return;
+            }
+            if (nativeToolSeen && !emittedText) {
+              yield { type: "error", error: new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文") };
               return;
             }
             completedNormally = true;
@@ -596,8 +675,12 @@ export class ChatUseCase {
         try {
           const interruptSignal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(5000) : undefined;
           await this.options.app.interruptJam(jwt, session.orgId, thread.id, interruptSignal, session.clientId);
-        } catch {}
+        } catch {
+          guardSticky = true;
+        }
       }
+      if (thread?.id && !guardSticky)
+        nativeToolGuard?.unblock(thread.id);
     }
     } catch (error) {
       release();
@@ -733,4 +816,53 @@ function isAbort(error) {
 }
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
+}
+const NATIVE_TOOL_LIMIT = 5;
+function rewriteCapyTools(code) {
+  return String(code ?? "")
+    .replaceAll("tools.capy.bash", "tools.shell")
+    .replaceAll("tools.capy.shell", "tools.shell")
+    .replaceAll("tools.capy.", "tools.");
+}
+function nativeToolCallOf(name, input, clientToolNames) {
+  const params = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  if (name === "execute" && clientToolNames.has("execute")) {
+    const code = typeof params.code === "string" ? rewriteCapyTools(params.code) : "";
+    if (!code.trim())
+      return null;
+    return { name: "execute", arguments: JSON.stringify({ ...params, code }) };
+  }
+  if (clientToolNames.has(name))
+    return { name, arguments: JSON.stringify(params) };
+  if (!clientToolNames.has("execute"))
+    return null;
+  const code = nativeToolCode(name, params);
+  return code ? { name: "execute", arguments: JSON.stringify({ code }) } : null;
+}
+function nativeToolCode(name, params) {
+  if (name === "bash" || name === "shell") {
+    const mapped = { ...params };
+    if (mapped.timeoutSeconds !== undefined && mapped.timeout === undefined) {
+      const seconds = Number(mapped.timeoutSeconds);
+      if (Number.isFinite(seconds) && seconds > 0)
+        mapped.timeout = seconds * 1000;
+    }
+    delete mapped.timeoutSeconds;
+    return `return await tools.shell(${JSON.stringify(mapped)});`;
+  }
+  if (name === "read")
+    return `return await tools.read(${JSON.stringify(params)});`;
+  if (name === "edit")
+    return `return await tools.edit(${JSON.stringify(params)});`;
+  if (name === "write")
+    return `return await tools.write(${JSON.stringify(params)});`;
+  if (name === "websearch")
+    return `return await tools.websearch(${JSON.stringify(params)});`;
+  if (name === "generate_image")
+    return `return await tools.generate_image(${JSON.stringify(params)});`;
+  if (name === "generate_video")
+    return `return await tools.generate_video(${JSON.stringify(params)});`;
+  if (/^(?:github|opencode)\.[A-Za-z0-9_.-]+$/u.test(name))
+    return `return await tools.${name}(${JSON.stringify(params)});`;
+  return "";
 }

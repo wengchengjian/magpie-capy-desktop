@@ -42,6 +42,7 @@ import { ChatUseCase } from "./src/capy/application/chat.mjs"
 import { ConversationRegistry } from "./src/capy/application/conversation.mjs"
 import { WorkspaceResolver } from "./src/capy/application/workspace-target.mjs"
 import { MinimalVariantGate } from "./src/capy/application/minimal-gate.mjs"
+import { NativeToolGuard } from "./src/capy/application/native-tool-guard.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
@@ -332,7 +333,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     onWarn: (message) => logger.warn(message),
   })
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
-  const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace })
+  const nativeToolGuard = new NativeToolGuard()
+  const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace, nativeToolGuard })
   const device = new DeviceUseCase(runtime)
   const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger) })
   const catalog = new CatalogUseCase({
@@ -352,6 +354,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     clock,
     tools,
     toolsEnabled,
+    nativeToolGuard,
     realtime,
     conversations,
     reuseEnabled,

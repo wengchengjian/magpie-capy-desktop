@@ -77,6 +77,8 @@ ${escapeForPrompt(systems.join(`
 
 `))}`);
   }
+  if (trimmedInstruction)
+    blocks.push("TOOL BRIDGE MODE: Capy native tools are disabled. Use only the JSON envelope at the end of this message to call the client's tools.");
   blocks.push(tag("CONVERSATION"));
   for (const turn of turns) {
     if (turn.role === "tool") {

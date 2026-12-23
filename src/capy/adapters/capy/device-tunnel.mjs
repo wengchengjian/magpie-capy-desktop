@@ -629,6 +629,11 @@ function truncateLine(line, maxChars) {
 }
 export async function machineResult(handler, params, context) {
   const ctx = contextOf(context);
+  if (handler !== "worktree_ensure" && handler !== "worktree_list") {
+    const blocked = ctx.nativeToolGuard?.reasonOf?.(ctx.jamId);
+    if (blocked)
+      return fail("MachineServer.Unavailable", blocked);
+  }
   const capability = ctx.capability ?? "files";
   const refusal = refusalFor(handler, capability);
   if (refusal)
@@ -814,6 +819,7 @@ export class HeadlessDevice {
   capability;
   audit;
   hardware;
+  nativeToolGuard;
   ws = null;
   ready = false;
   connectPromise = null;
@@ -840,6 +846,7 @@ export class HeadlessDevice {
     this.capability = options.capability ?? "files";
     this.audit = options.audit;
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
+    this.nativeToolGuard = options.nativeToolGuard;
   }
   get info() {
     return {
@@ -1142,12 +1149,15 @@ export class HeadlessDevice {
       const handler = String(record.handler ?? "");
       const params = record.params && typeof record.params === "object" ? record.params : {};
       const root = resolveMachineRoot(stream.headers, this.defaultRoot, this.roots);
+      const jamId = jamIdOf(stream.headers);
       result = await machineResult(handler, params, {
         base: this.worktreeBase,
         root,
+        ...jamId ? { jamId } : {},
         ...this.linkedRoots.length > 0 ? { linkedRoots: this.linkedRoots } : {},
         capability: this.capability,
-        ...this.audit ? { audit: this.audit } : {}
+        ...this.audit ? { audit: this.audit } : {},
+        ...this.nativeToolGuard ? { nativeToolGuard: this.nativeToolGuard } : {}
       });
       if (handler === "worktree_ensure" && result.status === "succeeded") {
         const created = result.result?.root;
@@ -1201,6 +1211,7 @@ export class HeadlessDeviceRuntime {
   capability;
   WebSocketImpl;
   hardware;
+  nativeToolGuard;
   devices = new Map;
   pendingDevices = new Set;
   inflight = new Map;
@@ -1214,6 +1225,7 @@ export class HeadlessDeviceRuntime {
     this.logger = options.logger;
     this.WebSocketImpl = options.WebSocketImpl;
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
+    this.nativeToolGuard = options.nativeToolGuard;
     this.workspace = normalizeWorkspace(options.workspace);
     this.deviceName = options.deviceName?.trim() || defaultDeviceName();
     this.capability = machineCapabilityOf(options.env ?? process.env, (message) => {
@@ -1477,6 +1489,7 @@ export class HeadlessDeviceRuntime {
         ...Array.isArray(workspaces) ? { workspaces } : {},
         ...this.WebSocketImpl ? { WebSocketImpl: this.WebSocketImpl } : {},
         ...this.hardware ? { hardware: this.hardware } : {},
+        ...this.nativeToolGuard ? { nativeToolGuard: this.nativeToolGuard } : {},
         ...this.logger ? { audit: (entry) => this.logger?.event("machine_audit", { ...entry }) } : {}
       });
       this.pendingDevices.add(device);

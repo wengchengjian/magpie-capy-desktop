@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.2.8` |
+| 当前版本 | `0.2.9` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -17,26 +17,26 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.2.8
+版本        0.2.9
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 32 个（另有 `src/capy/**` 47 个协议实现） |
-| `tests/` | 42 个 / 566 条（`node --test` 全过） |
+| `src/` 模块 | 32 个（另有 `src/capy/**` 48 个协议实现） |
+| `tests/` | 42 个 / 572 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.2.8）：
+已验证（0.2.9）：
 
-- `node --test`：566 通过 / 0 失败（42 个测试文件）；
+- `node --test`：572 通过 / 0 失败（42 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
 - `node scripts/check-error-codes.mjs .`：0 失败；
 - `node scripts/check-ua.mjs .`：0 失败 / 0 警告；
 - `node scripts/check-docs.mjs`：4 通过 / 0 失败；
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
-- `npm pack --dry-run`：167 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
+- `npm pack --dry-run`：168 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
 - npm 发布：`magpie-capy-desktop@0.2.8` 已发布（dist.shasum `fe1b1340ffe8e78d65aac5e0bf561f4fa48226b4`；`latest` 已指向 `0.2.8`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；`0.2.7` 的 dist.shasum 为 `ecfb60467328bf0cb7b6a6182dd03d6f0e147af8`；
 - GitHub Release `v0.2.8` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.8；`v0.2.7`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.7；
 - `node scripts/check-maintenance.mjs`：8 通过 / 0 警告 / 0 失败；
@@ -45,11 +45,12 @@
 - 工作区：`createJam` 支持项目端点与 `device.workspace`（`linked`/`worktree`），无头设备配置 `linked` 工作区时上报并在该目录执行机器工具；
 - 真实 app API 校验：`POST /app/orgs/{orgId}/projects/{projectId}/jams` 接受 `device.workspace` 的 `linked` 与 `worktree` 形状（用不存在的模型触发 `ModelSelection.Rejected`，未创建线程）；无项目端点对 `linked` 工作区返回 `A thread without a project runs on a device in a new folder, not a linked one`；
 - 自动解析：用真实账号只读验证 `WorkspaceResolver`：`F:\project\tlbb-rewrite` 与子目录解析到 TLBB 项目 + 桌面端设备 + linked 工作区，`F:\project\magpie-capy` 按项目名解析到 magpie-capy 项目，未知目录返回空；`x-magpie-work-dir` 为 percent-encoded，已解码并支持 Windows `/mnt/<盘符>` 路径；
-- 工具桥：提示词明确要求模型只使用请求里的工具、不调用 Capy 内置工具；Capy 内置工具由服务端定义，插件无法从 API 禁用，可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性；
+- 工具桥：提示词开头和结尾都明确要求模型只使用请求里的工具、不调用 Capy 内置工具；Capy 内置工具由服务端定义，插件无法从 API 禁用，可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性；工具桥请求期间 `NativeToolGuard` 按 jam 拒绝原生机器工具（`worktree_ensure`/`worktree_list` 放行），realtime 原生 `tool-call` 转成客户端工具调用并中止线程、丢弃复用绑定；
 - Responses API：`/responses` 非流式/流式/工具调用/未知 `previous_response_id` 路由测试通过；`parseResponsesRequest` 与 `encodeResponses*` 单测通过；`previous_response_id`/`conversation` 带附件时继续复用线程并发送 `files`；线程忙返回 503、失效/失败返回 400，不静默新建线程；
 - 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、中途带附件复用并发送 `files`、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
 - 0.2.3 新增能力（附件复用、`waitForIdle` 失败/等待顺序修复、`previous_response_id` 占用/失效错误、realtime 不可用禁用复用、会话头/body 会话键扩展）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
 - 0.2.4：机器工具默认改为 `full`（默认启用 `bash` 等全部特性）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部禁用；离线单测通过。
+- 0.2.9：原生工具调用与思考拼接修复——realtime 识别非 `message_user` 的 `tool-call` 为 `native_tool`，不再触发思考回落；`execute` 转成客户端 `execute`（`tools.capy.bash`/`shell` → `tools.shell`，其余 `tools.capy.*` → `tools.*`），`read`/`edit`/`write`/`bash` 等转成客户端 `execute` 代码；转换后立即 `interrupt` 线程并丢弃复用绑定；工具桥期间 `NativeToolGuard` 拒绝原生机器工具；连续 5 次原生工具调用中止并报错。
 - 0.2.8：取消与孤立线程修复——`chat.stream` 收尾改用独立 5 秒超时信号调用 `interruptJam`，不再用已中止的 `run.signal`；请求中止/响应流取消立即取消当前线程；线程创建后若信号已中止立即 `interrupt` 并抛 `AbortError`；`onThread` 记住取消标记，覆盖 `createJam` 返回前已取消的竞态。
 - 0.2.7：思考循环与空回复修复——realtime 只有 `reasoning` 后收到 `empty reply`（或 `done`/`failed`）时把思考文本作为正文回落输出，避免 opencode 反复重试；工具提示词禁止直接调用 Capy 内置工具（`message_user` 除外），避免模型在原生工具与客户端 JSON 信封之间反复思考；回落正文带 `fallback` 标记，工具嗅探不误判；错误回落时线程标记 `needsProbe`。
 - 0.2.6：请求侧历史清洗——发给 Capy 前清洗 assistant 文本 content 里的 `message_user` 工具桥信封（正文 + 信封删信封，只有信封还原 `state: "final"` 文本，只取第一个 final 信封）；不改 user/system/tool、`toolCalls` 与非文本 part；清洗在 `chat.stream` 之前确定性执行，线程复用 prefix hash / `sentCount` 保持一致。

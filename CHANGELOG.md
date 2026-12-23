@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.9 — 2026-12-23
+
+**原生工具调用与思考拼接修复**
+
+- 修复 opencode 等客户端看不到工具输出、只看到思考内容拼在一起的问题：realtime 流现在识别非 `message_user` 的原生 `tool-call`（`execute`/`read`/`edit`/`write`/`bash`/`wait` 等），不再把它当成「只有思考」而回落正文；原生工具调用会转成客户端工具调用（`execute` 保留代码并把 `tools.capy.*` 改写为客户端 `tools.*`，`bash`/`shell` 映射为 `tools.shell`；`read`/`edit`/`write`/`bash` 等转成客户端 `execute` 代码），同时立即 `interrupt` 当前 Capy 线程并丢弃该线程的复用绑定，下一轮用完整对话新建线程。
+- 工具桥请求期间，无头设备隧道拒绝该线程的 Capy 原生机器工具（`bash`/`read`/`write`/`edit`/`file_*`），返回明确提示要求模型改用 JSON 信封；`worktree_ensure`/`worktree_list` 仍放行，避免影响线程工作区初始化。
+- 工具提示词在开头和结尾都强调 Capy 原生工具已禁用并列出客户端工具；复用线程每轮追加 JSON 信封提醒。原生工具调用后不再回落思考正文；连续 5 次原生工具调用会中止线程并报错。
+
 ## 0.2.8 — 2026-12-23
 
 **取消与孤立线程修复**

@@ -27,10 +27,13 @@ export class PromptToolBridge {
     const required = forced || toolChoice === "required";
     const lines = [
       "# Tools",
+      "IMPORTANT: Capy's native tools (execute, read, write, edit, bash, wait, search, describe, etc.) are DISABLED for this request. Calling them returns an error and does not reach the user. You must use the JSON envelope below to call the client's tools.",
+      `Client tools available: ${defs.map((item) => item.name).join(", ")}`,
       "You can call these tools when the user's request needs them:",
       JSON.stringify(defs, null, 2),
       "",
       "Use only the tools listed above. Do not call Capy's built-in tools (execute, read, write, edit, bash, etc.) directly or through this JSON envelope, even when a client tool has the same name; the client will run the tool you name and send the result back.",
+      "If the client provides a tool named `execute`, call it through the JSON envelope, not as a native tool. The client's `execute` runtime has its own `tools.*` catalog; do not assume Capy's `tools.capy.*` names.",
       "`message_user` is the only native Capy tool you may call. Never put `message_user` in this JSON envelope; if you use it, call it natively. If you answer in text, do not also emit a `message_user` JSON envelope.",
       "To call a client tool, reply with exactly one JSON object and nothing else:",
       '{"tool_calls":[{"name":"<tool_name>","arguments":{}}]}',

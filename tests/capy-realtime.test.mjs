@@ -211,6 +211,31 @@ test("RealtimeClient：turn-end settled 在 settleMs 后结束；连接提前关
   }
 })
 
+test("RealtimeClient：原生工具调用产出 native_tool，turn-end settled 不提前结束，下一轮继续", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "reasoning-delta", id: "r1", text: "先想" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-input-start", id: "c1", name: "execute" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-call", id: "c1", name: "execute", input: { code: "return 1" } } }))
+  ws.message(delta("jam_1", { type: "turn-end", outcome: "settled" }))
+  assert.deepEqual(await first, { value: { type: "reasoning", text: "先想" }, done: false })
+  assert.deepEqual(await iterator.next(), {
+    value: { type: "native_tool", name: "execute", input: { code: "return 1" } },
+    done: false,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  ws.message(delta("jam_1", { type: "turn-start" }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "改用信封" } }))
+  ws.message(delta("jam_1", { type: "run-end", status: "done" }))
+  assert.deepEqual(await iterator.next(), { value: { type: "delta", text: "改用信封" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+  assert.equal((await iterator.next()).done, true)
+})
+
 test("RealtimeClient：abort 信号以 AbortError 结束", async () => {
   FakeWebSocket.instances = []
   const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })

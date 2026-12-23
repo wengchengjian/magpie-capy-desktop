@@ -19,6 +19,8 @@ import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix
 import { collectAttachments } from "../src/capy/application/attachments.mjs"
 import { PublicSseNormalizer } from "../src/capy/application/stream.mjs"
 import { ChatUseCase } from "../src/capy/application/chat.mjs"
+import { ConversationRegistry } from "../src/capy/application/conversation.mjs"
+import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
 import { WorkspaceResolver } from "../src/capy/application/workspace-target.mjs"
 import { buildUsage, withDeviceWindow } from "../src/capy/application/usage.mjs"
 import { CapyError, accountSuspendedError, isAccountSuspended } from "../src/capy/domain/errors.mjs"
@@ -1372,6 +1374,220 @@ test("ChatUseCase：realtime 只有 reasoning 就 done 时回落正文", async (
   assert.deepEqual(events, [
     { type: "reasoning", text: "先想" },
     { type: "delta", text: "先想", fallback: true },
+    { type: "done" },
+  ])
+})
+
+test("ChatUseCase：原生 execute 工具调用转成客户端 execute，并中止线程、丢弃复用", async () => {
+  const calls = { create: [], interrupt: [], blockedAtCreate: [] }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const guard = new NativeToolGuard()
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam(jwt, orgId, input) {
+      calls.create.push(input)
+      calls.blockedAtCreate.push(guard.isBlocked(input.jamId))
+      return { id: input.jamId, primaryMachine: { kind: "device" } }
+    },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam(jwt, orgId, jamId) { calls.interrupt.push(jamId) },
+  }
+  const realtime = {
+    async* stream() {
+      yield { type: "reasoning", text: "先想" }
+      yield { type: "native_tool", name: "execute", input: { code: "const r = await tools.capy.bash({ command: \"ls\" }); return r.output;" } }
+      yield { type: "done" }
+    },
+  }
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 })
+  const chat = new ChatUseCase({
+    app,
+    publicApi: { async* streamThread() {} },
+    device: { async ensure() { return { id: "device_1" } } },
+    ids: { ulid: (() => { let n = 0; return () => `01J0000000000000000000000${n++}` })(), uuid: () => "uuid-1" },
+    clock: { now: () => 1_700_000_000_000 },
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    realtime,
+    conversations,
+    nativeToolGuard: guard,
+  })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "execute", description: "run", parameters: { type: "object" } } }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.create.length, 1)
+  assert.equal(calls.blockedAtCreate[0], true)
+  assert.equal(calls.interrupt.length, 1)
+  assert.equal(calls.interrupt[0], calls.create[0].jamId)
+  assert.equal(guard.isBlocked(calls.create[0].jamId), false)
+  assert.equal(conversations.entries.size, 0)
+  assert.deepEqual(events, [
+    { type: "reasoning", text: "先想" },
+    { type: "tool", calls: [{ name: "execute", arguments: JSON.stringify({ code: "const r = await tools.shell({ command: \"ls\" }); return r.output;" }) }] },
+  ])
+})
+
+test("ChatUseCase：原生 read 工具调用转成客户端 execute 代码", async () => {
+  const calls = { interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam(jwt, orgId, input) { return { id: input.jamId, primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const realtime = {
+    async* stream() {
+      yield { type: "native_tool", name: "read", input: { path: "a.txt", offset: 1, limit: 10 } }
+    },
+  }
+  const chat = new ChatUseCase({
+    app,
+    publicApi: { async* streamThread() {} },
+    device: { async ensure() { return { id: "device_1" } } },
+    ids: { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" },
+    clock: { now: () => 1_700_000_000_000 },
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    realtime,
+  })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "execute", description: "run", parameters: { type: "object" } } }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.interrupt, 1)
+  assert.deepEqual(events, [
+    { type: "tool", calls: [{ name: "execute", arguments: JSON.stringify({ code: "return await tools.read({\"path\":\"a.txt\",\"offset\":1,\"limit\":10});" }) }] },
+  ])
+})
+
+test("ChatUseCase：原生工具调用后不回落思考正文，直接报错", async () => {
+  const calls = { interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam(jwt, orgId, input) { return { id: input.jamId, primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const realtime = {
+    async* stream() {
+      yield { type: "reasoning", text: "先想" }
+      yield { type: "native_tool", name: "wait", input: { ids: ["op:1"] } }
+      yield { type: "done" }
+    },
+  }
+  const chat = new ChatUseCase({
+    app,
+    publicApi: { async* streamThread() {} },
+    device: { async ensure() { return { id: "device_1" } } },
+    ids: { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" },
+    clock: { now: () => 1_700_000_000_000 },
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    realtime,
+  })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "execute", description: "run", parameters: { type: "object" } } }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.interrupt, 1)
+  assert.equal(events.length, 2)
+  assert.deepEqual(events[0], { type: "reasoning", text: "先想" })
+  assert.equal(events[1].type, "error")
+  assert.match(events[1].error.message, /Capy 内置工具/)
+})
+
+test("ChatUseCase：原生工具调用后模型改用 JSON 信封仍可产出工具调用并丢弃复用", async () => {
+  const calls = { interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam(jwt, orgId, input) { return { id: input.jamId, primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const envelope = JSON.stringify({ tool_calls: [{ name: "execute", arguments: { code: "return 1" } }] })
+  const realtime = {
+    async* stream() {
+      yield { type: "native_tool", name: "wait", input: { ids: ["op:1"] } }
+      yield { type: "delta", text: envelope }
+      yield { type: "done" }
+    },
+  }
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 })
+  const chat = new ChatUseCase({
+    app,
+    publicApi: { async* streamThread() {} },
+    device: { async ensure() { return { id: "device_1" } } },
+    ids: { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" },
+    clock: { now: () => 1_700_000_000_000 },
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    realtime,
+    conversations,
+  })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "execute", description: "run", parameters: { type: "object" } } }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.interrupt, 0)
+  assert.equal(conversations.entries.size, 0)
+  assert.deepEqual(events, [
+    { type: "delta", text: envelope },
     { type: "done" },
   ])
 })
