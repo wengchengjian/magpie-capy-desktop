@@ -36,16 +36,16 @@
 - `node scripts/check-docs.mjs`：4 通过 / 0 失败；
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
-- `npm pack --dry-run`：168 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- npm 发布：`magpie-capy-desktop@0.2.10` 已发布（dist.shasum `ecd9b94355fc80f570ed86ca82ef291310c73c2c`；`latest` 已指向 `0.2.10`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；`0.2.9` 的 dist.shasum 为 `cb6e61613dcb1ca702ab78f1b3d86efce60e45d2`；`0.2.8` 的 dist.shasum 为 `fe1b1340ffe8e78d65aac5e0bf561f4fa48226b4`；`0.2.7` 的 dist.shasum 为 `ecfb60467328bf0cb7b6a6182dd03d6f0e147af8`；
-- GitHub Release `v0.2.10` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.10；`v0.2.9`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.9；`v0.2.8`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.8；`v0.2.7`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.7；
+- `npm pack --dry-run`：171 个文件，`docs/internals.md`、`src/capy/**`、`src/capy/application/tool-bridge.mjs` 与 `jam-session.mjs` 均在包内；
+- npm 发布：`magpie-capy-desktop@0.3.0` 已发布（dist.shasum `ce94d529ce26b3911e01b57547c2d8f779818add`；`latest` 已指向 `0.3.0`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；`0.2.10` 的 dist.shasum 为 `ecd9b94355fc80f570ed86ca82ef291310c73c2c`；`0.2.9` 的 dist.shasum 为 `cb6e61613dcb1ca702ab78f1b3d86efce60e45d2`；`0.2.8` 的 dist.shasum 为 `fe1b1340ffe8e78d65aac5e0bf561f4fa48226b4`；`0.2.7` 的 dist.shasum 为 `ecfb60467328bf0cb7b6a6182dd03d6f0e147af8`；
+- GitHub Release `v0.3.0` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.3.0（release workflow `51307507819` 成功）；`v0.2.10`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.10；`v0.2.9`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.9；`v0.2.8`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.8；`v0.2.7`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.7；
 - `node scripts/check-maintenance.mjs`：8 通过 / 0 警告 / 0 失败；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
 - 工作区：`createJam` 支持项目端点与 `device.workspace`（`linked`/`worktree`），无头设备配置 `linked` 工作区时上报并在该目录执行机器工具；
 - 真实 app API 校验：`POST /app/orgs/{orgId}/projects/{projectId}/jams` 接受 `device.workspace` 的 `linked` 与 `worktree` 形状（用不存在的模型触发 `ModelSelection.Rejected`，未创建线程）；无项目端点对 `linked` 工作区返回 `A thread without a project runs on a device in a new folder, not a linked one`；
 - 自动解析：用真实账号只读验证 `WorkspaceResolver`：`F:\project\tlbb-rewrite` 与子目录解析到 TLBB 项目 + 桌面端设备 + linked 工作区，`F:\project\magpie-capy` 按项目名解析到 magpie-capy 项目，未知目录返回空；`x-magpie-work-dir` 为 percent-encoded，已解码并支持 Windows `/mnt/<盘符>` 路径；
-- 工具桥：提示词开头和结尾都明确要求模型只使用请求里的工具、不调用 Capy 内置工具；Capy 内置工具由服务端定义，插件无法从 API 禁用，可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性；工具桥请求期间 `NativeToolGuard` 按 jam 拒绝原生机器工具（`worktree_ensure`/`worktree_list` 放行），realtime 原生 `tool-call` 转成客户端工具调用并中止线程、丢弃复用绑定；
+- 工具桥：提示词开头和结尾都明确要求模型只使用请求里的工具、不调用 Capy 内置工具；Capy 内置工具由服务端定义，插件无法从 API 禁用，可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性；工具桥请求期间 `NativeToolGuard` 按 jam 拒绝未声明的原生机器工具（`worktree_ensure`/`worktree_list` 放行）；0.3.0 起设备工具调用走 hold/settle：设备隧道挂起 `/v1/invocations`，`ToolBridgeHub` 映射成客户端 `tool_calls`，下一轮 `role: tool` 结果整形回填后同一 jam 继续，不再 `interrupt` 重建线程；`tool_choice`/`parallel_tool_calls`/缺参/未声明工具拒绝；
 - Responses API：`/responses` 非流式/流式/工具调用/未知 `previous_response_id` 路由测试通过；`parseResponsesRequest` 与 `encodeResponses*` 单测通过；`previous_response_id`/`conversation` 带附件时继续复用线程并发送 `files`；线程忙返回 503、失效/失败返回 400，不静默新建线程；
 - 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、中途带附件复用并发送 `files`、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
 - 0.2.3 新增能力（附件复用、`waitForIdle` 失败/等待顺序修复、`previous_response_id` 占用/失效错误、realtime 不可用禁用复用、会话头/body 会话键扩展）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
