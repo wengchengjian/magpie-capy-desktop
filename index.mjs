@@ -12,7 +12,8 @@ import { CapyAppClient } from "./src/capy/adapters/capy/app-client.mjs"
 import { createDesktopVersionProbe, FALLBACK_DESKTOP_VERSION, UA } from "./src/capy/adapters/capy/client-version.mjs"
 import { CapyLoginSources } from "./src/capy/adapters/capy/browser-login.mjs"
 import { combineCookieInputs, resolveCookieCredential } from "./src/capy/adapters/capy/cookie-login.mjs"
-import { HeadlessDeviceRuntime, FileSecretStore } from "./src/capy/adapters/capy/device-tunnel.mjs"
+import { HeadlessDeviceRuntime, FileSecretStore, stateDir } from "./src/capy/adapters/capy/device-tunnel.mjs"
+import { FileConversationStore } from "./src/capy/adapters/capy/conversation-store.mjs"
 import {
   CAPY_ORIGIN,
   CAPY_PUBLIC,
@@ -202,21 +203,23 @@ function requestHeader(input, init, name) {
   return ""
 }
 
-function conversationOf(input, init) {
+function conversationOf(input, init, route = "") {
+  const clientFingerprint = `${route}|${requestHeader(input, init, "originator").trim()}|${requestHeader(input, init, "user-agent").trim()}`
   const magpieSession = requestHeader(input, init, "x-magpie-session").trim() || requestHeader(input, init, "x-magpie-session-id").trim()
   const magpieSubagent = requestHeader(input, init, "x-magpie-subagent").trim() || requestHeader(input, init, "x-magpie-subagent-id").trim()
   const magpieParent = requestHeader(input, init, "x-magpie-parent-subagent").trim() || requestHeader(input, init, "x-magpie-parent-subagent-id").trim()
   if (magpieSession || magpieSubagent)
-    return { sessionId: magpieSession, subagentId: magpieSubagent, parentSubagentId: magpieParent, declared: true }
+    return { clientFingerprint, sessionId: magpieSession, subagentId: magpieSubagent, parentSubagentId: magpieParent, declared: true }
   const opencodeParent = requestHeader(input, init, "x-opencode-parent-session-id").trim()
   const opencodeSession = requestHeader(input, init, "x-opencode-session-id").trim()
   if (opencodeParent)
-    return { sessionId: opencodeParent, subagentId: opencodeSession, parentSubagentId: "", declared: true }
+    return { clientFingerprint, sessionId: opencodeParent, subagentId: opencodeSession, parentSubagentId: "", declared: true }
   if (opencodeSession)
-    return { sessionId: opencodeSession, subagentId: "", parentSubagentId: "", declared: true }
+    return { clientFingerprint, sessionId: opencodeSession, subagentId: "", parentSubagentId: "", declared: true }
   const claudeSession = requestHeader(input, init, "x-claude-code-session-id").trim()
   if (claudeSession)
     return {
+      clientFingerprint,
       sessionId: claudeSession,
       subagentId: requestHeader(input, init, "x-claude-code-agent-id").trim(),
       parentSubagentId: requestHeader(input, init, "x-claude-code-parent-agent-id").trim(),
@@ -225,7 +228,7 @@ function conversationOf(input, init) {
   const generic = requestHeader(input, init, "x-magpie-conversation").trim()
     || requestHeader(input, init, "x-session-id").trim()
     || requestHeader(input, init, "x-session-affinity").trim()
-  return { sessionId: generic, subagentId: "", parentSubagentId: "", declared: Boolean(generic) }
+  return { clientFingerprint, sessionId: generic, subagentId: "", parentSubagentId: "", declared: Boolean(generic) }
 }
 
 function decodeHeaderPath(value) {
@@ -307,10 +310,17 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const realtime = realtimeEnabled ? new RealtimeClient() : undefined
   const reuseFlag = String(process.env.MAGPIE_CAPY_THREAD_REUSE ?? "1").trim().toLowerCase()
   const reuseEnabled = reuseFlag !== "0" && reuseFlag !== "false" && reuseFlag !== "off"
+  const persistFlag = String(process.env.MAGPIE_CAPY_THREAD_PERSIST ?? "1").trim().toLowerCase()
+  const persistEnabled = persistFlag !== "0" && persistFlag !== "false" && persistFlag !== "off"
+  const conversationStore = reuseEnabled && persistEnabled
+    ? new FileConversationStore({ dir: stateDir(), onWarn: (message) => logger.warn(message) })
+    : undefined
   const conversations = new ConversationRegistry({
     ttlMs: Number(process.env.MAGPIE_CAPY_THREAD_TTL_MS) || undefined,
     max: Number(process.env.MAGPIE_CAPY_THREAD_MAX) || undefined,
     now: () => clock.now(),
+    store: conversationStore,
+    onWarn: (message) => logger.warn(message),
   })
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace })
@@ -617,10 +627,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 : []
               if (isResponses && (requestBody.previousResponseId || requestBody.conversationId) && files.length > 0)
                 return encodeErrorResponse(new CapyError("invalid_request", "Responses 会话复用暂不支持带附件的请求"))
-              const conversation = conversationOf(input, init)
+              const conversation = conversationOf(input, init, route)
               const responseId = isResponses ? `resp_${ids.ulid()}` : ""
               const previousEntry = isResponses && requestBody.previousResponseId
-                ? conversations.getResponse(requestBody.previousResponseId)
+                ? conversations.getResponse(requestBody.previousResponseId, { accountKey: accountKey(session), orgId: session.orgId })
                 : undefined
               if (isResponses && requestBody.previousResponseId && !previousEntry)
                 return encodeErrorResponse(new CapyError("invalid_request", "previous_response_id 不存在或已过期"))

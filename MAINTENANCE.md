@@ -8,38 +8,36 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.2.1` |
+| 当前版本 | `0.2.2` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
-| 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离）、图片/PDF 附件 |
+| 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
 
 ## 二、当前状态（2026-12-23）
 
 ```text
 分支        main（已提交并推送）
-版本        0.2.1
+版本        0.2.2
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 32 个（另有 `src/capy/**` 46 个协议实现） |
-| `tests/` | 41 个 / 526 条（`node --test` 全过） |
+| `src/` 模块 | 32 个（另有 `src/capy/**` 47 个协议实现） |
+| `tests/` | 42 个 / 532 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.2.1）：
+已验证（0.2.2）：
 
-- `node --test`：526 通过 / 0 失败（41 个测试文件）；
+- `node --test`：532 通过 / 0 失败（42 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
 - `node scripts/check-error-codes.mjs .`：0 失败；
 - `node scripts/check-ua.mjs .`：0 失败 / 0 警告；
 - `node scripts/check-docs.mjs`：4 通过 / 0 失败；
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
-- `npm pack --dry-run`：165 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- `npm view magpie-capy-desktop@0.2.1 version`：`0.2.1`（dist.shasum `cfc138b578977fdeeebf2594400772648e2b2ad8`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
-- GitHub Release `v0.2.1` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.1；
-- `node scripts/check-maintenance.mjs`：8 通过 / 0 警告 / 0 失败；
+- `npm pack --dry-run`：167 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
+- npm 发布：待 0.2.2 发布后补；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
 - 工作区：`createJam` 支持项目端点与 `device.workspace`（`linked`/`worktree`），无头设备配置 `linked` 工作区时上报并在该目录执行机器工具；

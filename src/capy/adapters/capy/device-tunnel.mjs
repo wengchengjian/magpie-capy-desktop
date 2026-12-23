@@ -263,7 +263,7 @@ function linkedWorkspaces(workspace) {
     };
   });
 }
-function stateDir() {
+export function stateDir() {
   const override = String(process.env.MAGPIE_CAPY_STATE_DIR ?? "").trim();
   if (override)
     return path.resolve(override);

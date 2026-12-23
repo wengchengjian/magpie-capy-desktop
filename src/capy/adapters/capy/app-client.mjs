@@ -1,4 +1,5 @@
 import os from "node:os";
+import { randomUUID } from "node:crypto";
 import { ACCOUNT_SUSPENDED_TAG, CapyError, isAccountSuspended, mapUpstream } from "../../domain/errors.mjs";
 import { MAX_429_RETRIES, requestJson } from "../platform/http.mjs";
 import { ClerkClient } from "./clerk-client.mjs";
@@ -309,17 +310,18 @@ export class CapyAppClient {
   async sendMessage(jwt, orgId, jamId, input, signal, clientId = "") {
     const payload = {
       text: input.text,
-      ...input.modelId ? {
-        model: {
-          modelId: input.modelId,
-          ...input.reasoningMode ? { reasoningMode: input.reasoningMode } : {},
-          ...input.modes && Object.keys(input.modes).length > 0 ? { modes: input.modes } : {}
-        }
-      } : {},
-      ...input.files && input.files.length > 0 ? { files: input.files } : {},
-      ...input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {},
-      ...input.clientKey ? { clientKey: input.clientKey } : {},
-      delivery: input.delivery ?? "queue"
+      mentions: input.mentions && input.mentions.length > 0 ? input.mentions : [],
+      model: input.modelId ? {
+        modelId: input.modelId,
+        ...input.reasoningMode ? { reasoningMode: input.reasoningMode } : {},
+        ...input.modes && Object.keys(input.modes).length > 0 ? { modes: input.modes } : {}
+      } : null,
+      delivery: input.delivery ?? "queue",
+      files: input.files && input.files.length > 0 ? input.files : null,
+      clientKey: input.clientKey || randomUUID(),
+      editOf: null,
+      switchTo: null,
+      retryOf: null
     };
     const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/${encodeURIComponent(jamId)}/message`, {
       method: "POST",
@@ -356,6 +358,7 @@ export class CapyAppClient {
         return {
           id: String(record.id ?? jamId),
           status: String(record.status ?? ""),
+          ...typeof record.runStatus === "string" ? { runStatus: record.runStatus } : {},
           ...record.ask === null || record.ask && typeof record.ask === "object" ? { ask: record.ask } : {}
         };
       }

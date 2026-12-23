@@ -405,6 +405,25 @@ test("CapyAppClient.getJam 走 POST /jams/by-id + storeHeaders + NDJSON detail",
   assert.equal(headers.origin, CAPY_APP_ORIGIN)
 })
 
+test("CapyAppClient.getJam 保留 runStatus，供线程复用判断是否真正空闲", async () => {
+  const ndjson = JSON.stringify({
+    shape: "detail",
+    type: "records",
+    records: [{ id: "jam_1", status: "idle", runStatus: "running" }],
+    missing: [],
+  })
+  const fetchImpl = fakeFetch(async () => new Response(ndjson, {
+    status: 200,
+    headers: { "content-type": "application/x-ndjson" },
+  }))
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.13.1" })
+  assert.deepEqual(await app.getJam("jwt-token", "org_1", "jam_1"), {
+    id: "jam_1",
+    status: "idle",
+    runStatus: "running",
+  })
+})
+
 test("CapyAppClient.getJam 支持 JSON frames、missing 与 error 帧", async () => {
   const framesFetch = fakeFetch(async () => jsonResponse({
     frames: [{ shape: "detail", type: "records", records: [{ id: "jam_2", status: "failed" }], missing: [] }],

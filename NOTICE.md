@@ -72,4 +72,29 @@
   - 许可：MIT
   - 参考内容：Responses API 请求/响应/SSE 映射、会话键与增量投递、线程复用思路；仅作为协议行为参考，本项目未复制其代码，相关实现为本项目独立编写。
 
+- [zuiyi233/capy2api](https://github.com/zuiyi233/capy2api)
+  - 许可：仓库未附许可证文件；本项目未复制其代码。
+  - 参考内容：持久化会话/响应映射、客户端指纹、`runStatus` 空闲判断与 `/message` 显式 null 字段；仅作为协议行为参考，相关实现为本项目独立编写。
+- [pingmike2/capy-magpie](https://github.com/pingmike2/capy-magpie)
+  - 许可：MIT
+  - 参考内容：side-thread 每请求隔离、`jams/delete` 清理与协议笔记；仅作为协议行为参考，本项目未复制其代码。
+- [grokboot/magpie-capy](https://github.com/grokboot/magpie-capy)
+  - 许可：MIT
+  - 参考内容：官方公开 API `/api/v1/threads/{id}/subagents`、`/api/v1/subagents/{id}/messages` 的子代理观测路径；仅作为公开 API 行为参考，本项目未复制其代码。
+- [techysy/10router](https://github.com/techysy/10router)
+  - 许可：AGPL-3.0（v1.8.1 起；早期版本为 MIT）
+  - 参考内容：按凭据持久化 jam 与 404/400 失效重建；仅作为协议行为参考，本项目未复制其代码。
+- [B1NXiN/Capy-Proxy](https://github.com/B1NXiN/Capy-Proxy)
+  - 许可：MIT
+  - 参考内容：realtime 与 `/app` API 行为；仅作为协议行为参考，本项目未复制其代码。
+- [lvyunqi/capy2api-plugin](https://github.com/lvyunqi/capy2api-plugin)
+  - 许可：MIT
+  - 参考内容：side-thread + `jams/delete` 清理；仅作为协议行为参考，本项目未复制其代码。
+- [411304344/magpie-Capy](https://github.com/411304344/magpie-Capy) / [Johorion/magpie-Capy](https://github.com/Johorion/magpie-Capy)
+  - 许可：MIT
+  - 参考内容：magpie 插件的公共 SSE 路径；仅作为协议行为参考，本项目未复制其代码。
+- [ThedoRap/free-riding-agent](https://github.com/ThedoRap/free-riding-agent)
+  - 许可：仓库未附许可证文件；本项目未复制其代码。
+  - 参考内容：JS 版 Capy 协议移植与 side-thread 回合；仅作为协议行为参考，相关实现为本项目独立编写。
+
 以上项目的版权归各自作者所有，按各自许可使用。本项目自身同样以 MIT 许可发布，完整许可正文见 `LICENSE`。

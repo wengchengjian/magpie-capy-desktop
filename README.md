@@ -22,7 +22,7 @@
 - **桌面端协议对齐** —— 请求头使用 `Capy/0.13.1 Chrome/156.0.8078.100 Electron/45.3.3` UA、完整五项 `x-capy-client-features`、每账号持久化的 32 位十六进制 `x-capy-client-id`、IANA `x-capy-client-timezone`、`x-capy-client-surface: desktop` 与逐请求 `traceparent`；`/events` 与 `POST /jams/by-id` 等 store worker 端点使用 `x-capy-timezone` 且不带 client-id/sec-ch-ua，与桌面端两套请求头一致。
 - **realtime 优先与回退** —— 对话优先连接桌面端 realtime WebSocket（`auth` + `subscribe`，消费 `text-delta`/`reasoning-delta`/`message_user` final/`run-end`/`turn-end`）；思考内容转成 `reasoning_content` 实时输出，`message_user` 的 `tool-input-delta` 与 `tool-call` 去重补齐最终回答；未产出内容前连接失败自动回退公共 API SSE，已产出内容后断开直接报错并中断线程；连接失败退避 60 秒，可用 `MAGPIE_CAPY_REALTIME=0` 关闭。
 - **性能优化** —— 桌面版本探测后台进行，不阻塞首个请求；`createJam` 已返回 `ask` 时跳过额外 `getJam`；登录/刷新/模型列表时后台预热设备隧道（`MAGPIE_CAPY_PREWARM_DEVICE=0` 可关闭），首次对话无需等待设备连接。
-- **线程复用与子代理隔离** —— 同一账号/组织/模型/目标工作区下，按 `x-magpie-session`、`x-magpie-subagent`、`x-magpie-parent-subagent`（以及 `x-opencode-*`、`x-claude-code-*`、`x-session-id` 等回退头）为 lead、每个子代理和嵌套子代理各自维护一条 Capy 线程；后续请求通过 `POST /app/orgs/{orgId}/jams/{jamId}/message` 只发送新增消息，工具请求发送 delta prompt，普通请求发送最后一条 user 文本。历史前缀不匹配、线程忙、带附件、实时流不可用或 `sendMessage` 返回 404 时自动回退新建线程；复用线程只走 realtime，避免公共 SSE 回放旧事件。`MAGPIE_CAPY_THREAD_REUSE=0` 可关闭，TTL 默认 30 分钟、最多 256 条。
+- **线程复用与子代理隔离** —— 同一账号/组织/模型/目标工作区下，按 `x-magpie-session`、`x-magpie-subagent`、`x-magpie-parent-subagent`（以及 `x-opencode-*`、`x-claude-code-*`、`x-session-id` 等回退头）为 lead、每个子代理和嵌套子代理各自维护一条 Capy 线程；会话键还包含客户端指纹（路由 + `Originator` + `User-Agent`），不同客户端共用同一会话头也不会串线程。后续请求通过 `POST /app/orgs/{orgId}/jams/{jamId}/message` 只发送新增消息，工具请求发送 delta prompt，普通请求发送最后一条 user 文本；载荷显式带 `mentions: []`、`model`/`files`/`editOf`/`switchTo`/`retryOf` 的 null 值，并在缺少 `clientKey` 时生成 UUID。线程与 `previous_response_id` 映射按账号持久化到状态目录（`threads-<account>.json`，目录 0700 / 文件 0600，原子替换），插件重启后仍可续聊；`MAGPIE_CAPY_THREAD_PERSIST=0` 可关闭。历史前缀不匹配、线程忙、带附件、实时流不可用或 `sendMessage` 返回 404 时自动回退新建线程；复用线程只走 realtime，避免公共 SSE 回放旧事件。`MAGPIE_CAPY_THREAD_REUSE=0` 可关闭，TTL 默认 30 分钟、最多 256 条。
 - **createJam 对齐与自动项目/工作区** —— 只发送有值字段（不显式 null），`clientKey` 默认等于 `requestId`（ULID），`model` 只带 `modelId` 与可选 `reasoningMode`/`modes`，`device` 为 `{ deviceId, workspace }`。未设置 `MAGPIE_CAPY_PROJECT_ID`/`MAGPIE_CAPY_WORKSPACE`/`MAGPIE_CAPY_DEVICE_ID` 时，按 magpie 请求头 `x-magpie-work-dir` 自动匹配 Capy 项目与设备工作区：读取 `/projects` 与 `/devices`，用最长目录前缀匹配本机已链接的文件夹，再按仓库（或项目名）匹配项目，优先选择已连接的本机桌面端设备并发送 `linked` 工作区；匹配不到时退回无项目线程。设置 `MAGPIE_CAPY_PROJECT_ID` 时走桌面端的项目端点 `POST /app/orgs/{orgId}/projects/{projectId}/jams`，不设时走无项目端点；固定环境变量仍可覆盖自动模式。`promptVariant` 默认不发（桌面端默认 `default`），需要时可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 显式尝试。生产版 0.13.1 不发送 `deviceGrant`，本插件同样不实现。
 - **无头设备隧道** —— WebSocket 握手带 `x-capy-device-sso-refusal: 1`；hello 使用 `clientVersion: "desktop 0.13.1"`、`desktop: true`、持久化 `installId` 与本机 `hardware` 信息（Windows 下探测 `formFactor`/`vendor`/`model`/`modelIdentifier` 及 CPU/内存/OS）；配置 `linked` 工作区时会在 hello 与 `workspaces-changed` 上报该目录，并把机器工具根目录切到该目录；支持 `session-config`、`workspaces-changed`、`ready`、`ping`/`pong` 与 10 秒客户端 ping。
 - **账号暂停识别与退避** —— 识别 Capy 的 `capy/AccountSuspended`（App 层 403）：明确提示登录仍有效但账号被暂停，不标成登录失效；设备隧道被拒时先探测 `/app/me`，确认暂停后不重新配对，并按账号退避 60 秒再试。
@@ -120,6 +120,7 @@ npm pack --dry-run
 | `MAGPIE_CAPY_THREAD_REUSE` | `1`（默认，启用线程复用）/ `0`（关闭，每次新建线程） |
 | `MAGPIE_CAPY_THREAD_TTL_MS` | 线程复用 TTL，默认 `1800000`（30 分钟） |
 | `MAGPIE_CAPY_THREAD_MAX` | 线程复用最多保留条数，默认 `256` |
+| `MAGPIE_CAPY_THREAD_PERSIST` | `1`（默认，按账号持久化线程与 `previous_response_id` 映射）/ `0`（仅内存） |
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |
 | `MAGPIE_CAPY_PROXY` | 代理 URL；`off` 禁用 |
 | `MAGPIE_CAPY_PROXY_FALLBACK` | `direct` 允许代理失败时直连兜底 |
@@ -148,7 +149,7 @@ npm pack --dry-run
 
 **realtime 连接失败会怎样？** 如果还没收到任何文本（包括 realtime 未产出文本就结束），插件会自动回退公共 API SSE；如果已经输出部分文本后连接断开，会直接报错并中断线程，避免重复内容。连续连接失败会退避 60 秒；也可以设置 `MAGPIE_CAPY_REALTIME=0` 始终走公共 SSE。
 
-**线程复用什么时候生效？** 需要同时满足：`MAGPIE_CAPY_REALTIME` 未关闭、请求带会话头（或 `/responses` 带 `conversation`/`metadata`/`prompt_cache_key`/`previous_response_id`）、账号/组织/模型/目标工作区一致、历史前缀匹配、线程空闲且没有附件。复用线程只走 realtime；实时流失败会报错并丢弃映射，不会回退公共 SSE 回放旧事件。
+**线程复用什么时候生效？** 需要同时满足：`MAGPIE_CAPY_REALTIME` 未关闭、请求带会话头（或 `/responses` 带 `conversation`/`metadata`/`prompt_cache_key`/`previous_response_id`）、账号/组织/模型/目标工作区与客户端指纹一致、历史前缀匹配、线程空闲（`status` 与 `runStatus` 都确认空闲）且没有附件。复用线程只走 realtime；实时流失败会报错并丢弃映射，不会回退公共 SSE 回放旧事件。线程与响应映射默认按账号持久化，插件重启后仍可续聊；`MAGPIE_CAPY_THREAD_PERSIST=0` 可关闭。
 
 **为什么没有签到？** Capy 没有每日签到活动，`checkin` 返回 `inactive`。
 
@@ -163,7 +164,15 @@ npm pack --dry-run
 | [baiz329/magpie-capy-server](https://github.com/baiz329/magpie-capy-server)（MIT） | 主要协议实现来源：Clerk 换票、`/app` 与公共 API 客户端、无头设备隧道、机器工具、SSE 归一化、工具桥、附件、模型目录、额度、错误分类、代理与脱敏；`src/capy/**` 由其 TypeScript 源码转写并修改 |
 | [baijiu666/magpie-Capy](https://github.com/baijiu666/magpie-Capy)（MIT） | `magpie-capy-server` 的上游项目，协议结论来源之一 |
 | [miludeerforest/Capy2API](https://github.com/miludeerforest/Capy2API)（未附许可证） | 仅参考 Clerk `/v1/client` 会话发现与 `/app` 行为；未复制代码 |
-| [haohaomin/capy2api-go](https://github.com/haohaomin/capy2api-go)（MIT） | 参考 Responses API 映射、会话键/增量投递与线程复用思路；未复制代码 |
+| [haohaomin/capy2api-go](https://github.com/haohaomin/capy2api-go)（MIT） | 参考 Responses API 映射、会话键/增量投递、线程复用与 side-thread 思路；未复制代码 |
+| [zuiyi233/capy2api](https://github.com/zuiyi233/capy2api)（未附许可证） | 参考持久化会话/响应映射、客户端指纹、`runStatus` 空闲判断与 `/message` 显式 null 字段；未复制代码 |
+| [pingmike2/capy-magpie](https://github.com/pingmike2/capy-magpie)（MIT） | 参考 side-thread 每请求隔离、`jams/delete` 清理与协议笔记；未复制代码 |
+| [grokboot/magpie-capy](https://github.com/grokboot/magpie-capy)（MIT） | 参考官方公开 API `/api/v1/threads/{id}/subagents`、`/api/v1/subagents/{id}/messages` 的子代理观测路径；未复制代码 |
+| [techysy/10router](https://github.com/techysy/10router)（AGPL-3.0） | 参考按凭据持久化 jam 与 404/400 失效重建；未复制代码 |
+| [B1NXiN/Capy-Proxy](https://github.com/B1NXiN/Capy-Proxy)（MIT） | 参考 realtime 与 `/app` API 行为；未复制代码 |
+| [lvyunqi/capy2api-plugin](https://github.com/lvyunqi/capy2api-plugin)（MIT） | 参考 side-thread + `jams/delete` 清理；未复制代码 |
+| [411304344/magpie-Capy](https://github.com/411304344/magpie-Capy) / [Johorion/magpie-Capy](https://github.com/Johorion/magpie-Capy)（MIT） | 参考 magpie 插件的公共 SSE 路径；未复制代码 |
+| [ThedoRap/free-riding-agent](https://github.com/ThedoRap/free-riding-agent)（未附许可证） | 参考 JS 版 Capy 协议移植与 side-thread 回合；未复制代码 |
 | [MYCF711/magpie-plugin-scaffold](https://github.com/MYCF711/magpie-plugin-scaffold)（MIT） | 九钩子结构、通用 `src/` 模块、检查脚本与文档模板 |
 
 完整版权声明见 [NOTICE.md](./NOTICE.md)；逆向结论、协议字段与安全边界见 [docs/internals.md](./docs/internals.md)。

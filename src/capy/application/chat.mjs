@@ -439,9 +439,11 @@ export class ChatUseCase {
       if (signal?.aborted)
         return false;
       const detail = await this.options.app.getJam(jwt, orgId, jamId, signal, clientId).catch(() => null);
-      if (detail?.status === "idle")
+      const status = String(detail?.status ?? "").toLowerCase();
+      const runStatus = String(detail?.runStatus ?? "").toLowerCase();
+      if ((status === "idle" || runStatus === "idle") && status !== "working" && runStatus !== "running" && runStatus !== "working")
         return true;
-      if (!detail || detail.status === "failed" || detail.status === "waiting")
+      if (!detail || status === "failed" || status === "waiting" || runStatus === "failed" || runStatus === "waiting")
         return false;
       if (attempt < 9)
         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -453,7 +455,9 @@ export class ChatUseCase {
     const blocked = askError(detail);
     if (blocked)
       return blocked;
-    if (detail?.status !== "failed")
+    const status = String(detail?.status ?? "").toLowerCase();
+    const runStatus = String(detail?.runStatus ?? "").toLowerCase();
+    if (status !== "failed" && runStatus !== "failed")
       return null;
     const events = await this.options.app.getJamEvents(jwt, orgId, jamId, signal, clientId).catch(() => []);
     for (const event of [...events].reverse()) {

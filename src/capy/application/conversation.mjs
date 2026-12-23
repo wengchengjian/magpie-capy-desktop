@@ -36,6 +36,7 @@ export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conve
   const subagentId = clean(conversation.subagentId);
   const parentSubagentId = clean(conversation.parentSubagentId);
   const conversationId = clean(conversation.conversationId);
+  const clientFingerprint = clean(conversation.clientFingerprint);
   const declared = Boolean(sessionId || subagentId || conversationId || conversation.declared);
   if (!declared && messages.length < 3)
     return "";
@@ -45,6 +46,8 @@ export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conve
     String(modelId ?? ""),
     String(targetKey ?? ""),
   ];
+  if (clientFingerprint)
+    parts.push(`client:${clientFingerprint}`);
   if (sessionId)
     parts.push(`session:${sessionId}`);
   if (subagentId)
@@ -75,36 +78,195 @@ export function lastUserText(messages) {
   return "";
 }
 
+function normalizeEntry(raw, accountKey, now, ttlMs) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    return null;
+  const key = clean(raw.key);
+  const jamId = clean(raw.jamId);
+  const owner = clean(raw.accountKey) || accountKey;
+  const orgId = clean(raw.orgId);
+  if (!key || !jamId || !owner || !orgId || owner !== accountKey)
+    return null;
+  const lastUsed = Number.isFinite(Number(raw.lastUsed)) ? Number(raw.lastUsed) : now;
+  if (now - lastUsed > ttlMs)
+    return null;
+  const sentCount = Number.isInteger(raw.sentCount) && raw.sentCount >= 0 ? raw.sentCount : 0;
+  return {
+    key,
+    jamId,
+    accountKey: owner,
+    orgId,
+    modelId: clean(raw.modelId),
+    targetKey: clean(raw.targetKey),
+    ...raw.target && typeof raw.target === "object" && !Array.isArray(raw.target) ? { target: raw.target } : {},
+    useHeadless: raw.useHeadless === true,
+    sentCount,
+    prefixHash: clean(raw.prefixHash),
+    toolHash: clean(raw.toolHash),
+    needsProbe: raw.needsProbe === true,
+    lastUsed,
+    busy: false,
+    dropped: false,
+    generation: Number.isInteger(raw.generation) && raw.generation > 0 ? raw.generation : 0,
+  };
+}
+
 export class ConversationRegistry {
   entries = new Map;
   responses = new Map;
   ttlMs;
   max;
   now;
+  store;
+  onWarn;
   nextGeneration = 1;
 
-  constructor({ ttlMs = DEFAULT_THREAD_TTL_MS, max = DEFAULT_THREAD_MAX, now = () => Date.now() } = {}) {
+  constructor({ ttlMs = DEFAULT_THREAD_TTL_MS, max = DEFAULT_THREAD_MAX, now = () => Date.now(), store, onWarn } = {}) {
     this.ttlMs = Math.max(1_000, Number(ttlMs) || DEFAULT_THREAD_TTL_MS);
     this.max = Math.max(1, Number(max) || DEFAULT_THREAD_MAX);
     this.now = now;
+    this.store = store ?? null;
+    this.onWarn = onWarn;
+    this.loadPersisted();
+  }
+
+  loadPersisted() {
+    if (!this.store?.loadAll)
+      return;
+    const now = this.now();
+    let docs;
+    try {
+      docs = this.store.loadAll();
+    } catch (error) {
+      this.onWarn?.(`读取线程复用缓存失败：${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    const dirtyAccounts = new Set();
+    for (const doc of Array.isArray(docs) ? docs : []) {
+      if (!doc || typeof doc !== "object" || Array.isArray(doc))
+        continue;
+      const accountKey = clean(doc.accountKey);
+      if (!accountKey)
+        continue;
+      const rawEntries = Array.isArray(doc.entries) ? doc.entries : [];
+      const rawResponses = Array.isArray(doc.responses) ? doc.responses : [];
+      if (rawEntries.length === 0 && rawResponses.length === 0)
+        dirtyAccounts.add(accountKey);
+      for (const raw of rawEntries) {
+        const entry = normalizeEntry(raw, accountKey, now, this.ttlMs);
+        if (!entry) {
+          dirtyAccounts.add(accountKey);
+          continue;
+        }
+        this.entries.set(entry.key, entry);
+        if (entry.generation > 0)
+          this.nextGeneration = Math.max(this.nextGeneration, entry.generation + 1);
+      }
+      for (const raw of rawResponses) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          dirtyAccounts.add(accountKey);
+          continue;
+        }
+        const responseId = clean(raw.responseId);
+        const entryKey = clean(raw.entryKey);
+        if (!responseId || !entryKey) {
+          dirtyAccounts.add(accountKey);
+          continue;
+        }
+        const entry = this.entries.get(entryKey);
+        if (!entry || entry.dropped || entry.accountKey !== accountKey) {
+          dirtyAccounts.add(accountKey);
+          continue;
+        }
+        const lastUsed = Number.isFinite(Number(raw.lastUsed)) ? Number(raw.lastUsed) : entry.lastUsed;
+        if (now - lastUsed > this.ttlMs) {
+          dirtyAccounts.add(accountKey);
+          continue;
+        }
+        this.responses.set(responseId, { entry, lastUsed });
+      }
+    }
+    for (const entry of this.entries.values()) {
+      if (!entry.generation)
+        entry.generation = this.nextGeneration++;
+    }
+    for (const accountKey of this.trim())
+      dirtyAccounts.add(accountKey);
+    this.persistAccounts(dirtyAccounts);
+  }
+
+  persistAccount(accountKey) {
+    const owner = clean(accountKey);
+    if (!owner || !this.store)
+      return;
+    const entries = [];
+    const responses = [];
+    for (const entry of this.entries.values()) {
+      if (entry.accountKey !== owner || entry.dropped || !entry.jamId)
+        continue;
+      entries.push({
+        key: entry.key,
+        jamId: entry.jamId,
+        accountKey: entry.accountKey,
+        orgId: entry.orgId,
+        modelId: entry.modelId,
+        targetKey: entry.targetKey,
+        ...entry.target ? { target: entry.target } : {},
+        useHeadless: entry.useHeadless === true,
+        sentCount: entry.sentCount ?? 0,
+        prefixHash: entry.prefixHash ?? "",
+        toolHash: entry.toolHash ?? "",
+        needsProbe: entry.needsProbe === true,
+        lastUsed: entry.lastUsed,
+        generation: entry.generation,
+      });
+    }
+    for (const [responseId, record] of this.responses) {
+      const entry = record?.entry;
+      if (!entry || entry.dropped || entry.accountKey !== owner)
+        continue;
+      responses.push({ responseId, entryKey: entry.key, lastUsed: record.lastUsed });
+    }
+    try {
+      if (entries.length === 0 && responses.length === 0)
+        this.store.remove?.(owner);
+      else
+        this.store.save?.(owner, { entries, responses });
+    } catch (error) {
+      this.onWarn?.(`写入线程复用缓存失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  persistAccounts(accountKeys) {
+    for (const accountKey of accountKeys ?? [])
+      this.persistAccount(accountKey);
   }
 
   sweep() {
     const now = this.now();
+    const affected = new Set();
     for (const [key, entry] of this.entries) {
       if (!entry.busy && now - entry.lastUsed > this.ttlMs) {
         entry.dropped = true;
         this.entries.delete(key);
+        if (entry.accountKey)
+          affected.add(entry.accountKey);
       }
     }
     for (const [responseId, record] of this.responses) {
-      if (record.entry?.dropped || now - record.lastUsed > this.ttlMs)
+      if (record.entry?.dropped || now - record.lastUsed > this.ttlMs) {
         this.responses.delete(responseId);
+        if (record.entry?.accountKey)
+          affected.add(record.entry.accountKey);
+      }
     }
-    this.trim();
+    for (const accountKey of this.trim())
+      affected.add(accountKey);
+    this.persistAccounts(affected);
   }
 
   trim() {
+    const affected = new Set();
     while (this.entries.size > this.max) {
       let oldestKey = "";
       let oldest = Infinity;
@@ -119,16 +281,23 @@ export class ConversationRegistry {
       if (!oldestKey)
         break;
       const entry = this.entries.get(oldestKey);
-      if (entry)
+      if (entry) {
         entry.dropped = true;
+        if (entry.accountKey)
+          affected.add(entry.accountKey);
+      }
       this.entries.delete(oldestKey);
     }
     while (this.responses.size > this.max) {
       const oldest = this.responses.keys().next().value;
       if (oldest === undefined)
         break;
+      const record = this.responses.get(oldest);
+      if (record?.entry?.accountKey)
+        affected.add(record.entry.accountKey);
       this.responses.delete(oldest);
     }
+    return affected;
   }
 
   get(key) {
@@ -170,12 +339,18 @@ export class ConversationRegistry {
       entry.dropped = true;
       this.entries.delete(key);
     }
+    if (entry.accountKey)
+      this.persistAccount(entry.accountKey);
   }
 
   bind(key, patch) {
     const previous = this.entries.get(key);
-    if (previous)
+    const affected = new Set();
+    if (previous) {
       previous.dropped = true;
+      if (previous.accountKey)
+        affected.add(previous.accountKey);
+    }
     const entry = {
       key,
       jamId: "",
@@ -186,16 +361,27 @@ export class ConversationRegistry {
       ...patch,
     };
     this.entries.set(key, entry);
-    this.trim();
+    for (const accountKey of this.trim())
+      affected.add(accountKey);
+    if (entry.accountKey)
+      affected.add(entry.accountKey);
+    this.persistAccounts(affected);
     return entry;
   }
 
   bindIfCurrent(key, entry, patch) {
     if (!entry || this.entries.get(key) !== entry)
       return false;
+    const previousAccountKey = entry.accountKey;
     Object.assign(entry, patch, { busy: false, dropped: false, lastUsed: this.now() });
     if (!entry.generation)
       entry.generation = this.nextGeneration++;
+    const affected = new Set();
+    if (previousAccountKey)
+      affected.add(previousAccountKey);
+    if (entry.accountKey)
+      affected.add(entry.accountKey);
+    this.persistAccounts(affected);
     return true;
   }
 
@@ -204,6 +390,8 @@ export class ConversationRegistry {
       return false;
     entry.dropped = true;
     this.entries.delete(key);
+    if (entry.accountKey)
+      this.persistAccount(entry.accountKey);
     return true;
   }
 
@@ -212,24 +400,34 @@ export class ConversationRegistry {
     if (entry)
       entry.dropped = true;
     this.entries.delete(key);
+    if (entry?.accountKey)
+      this.persistAccount(entry.accountKey);
   }
 
   bindResponse(responseId, entry) {
     if (!responseId || !entry)
       return;
+    this.responses.delete(responseId);
     this.responses.set(responseId, { entry, lastUsed: this.now() });
-    this.trim();
+    const affected = this.trim();
+    if (entry.accountKey)
+      affected.add(entry.accountKey);
+    this.persistAccounts(affected);
   }
 
-  getResponse(responseId) {
+  getResponse(responseId, scope) {
     this.sweep();
     const record = this.responses.get(responseId);
     if (!record)
       return undefined;
     if (record.entry?.dropped) {
       this.responses.delete(responseId);
+      if (record.entry?.accountKey)
+        this.persistAccount(record.entry.accountKey);
       return undefined;
     }
+    if (scope && ((scope.accountKey && record.entry?.accountKey !== scope.accountKey) || (scope.orgId && record.entry?.orgId !== scope.orgId)))
+      return undefined;
     return record.entry;
   }
 }

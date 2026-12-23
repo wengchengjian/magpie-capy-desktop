@@ -124,6 +124,15 @@ test("conversationKeyOf：lead / 子代理 / 嵌套子代理各自隔离", () =>
   assert.notEqual(lead, otherModel);
 });
 
+test("conversationKeyOf：不同客户端指纹隔离同一会话 id", () => {
+  const base = { accountKey: "a", orgId: "o", modelId: "m", targetKey: "t", messages: [] };
+  const codex = conversationKeyOf({ ...base, conversation: { sessionId: "s1", clientFingerprint: "/v1/responses|codex_cli_rs|codex-ua" } });
+  const dsh = conversationKeyOf({ ...base, conversation: { sessionId: "s1", clientFingerprint: "/v1/responses|dsh|dsh-ua" } });
+  assert.ok(codex);
+  assert.ok(dsh);
+  assert.notEqual(codex, dsh);
+});
+
 test("conversationKeyOf：无声明会话时至少 3 条消息才派生，且首条 user 决定种子", () => {
   const base = { accountKey: "a", orgId: "o", modelId: "m", targetKey: "t" };
   const one = conversationKeyOf({ ...base, conversation: {}, messages: [{ role: "user", content: "hi" }] });
@@ -536,4 +545,23 @@ test("ConversationRegistry：bind 替换旧条目后，旧请求不能覆盖或�
   assert.equal(registry.get("k").jamId, "jam_next");
   assert.equal(registry.dropIfCurrent("k", next), true);
   assert.equal(registry.get("k"), undefined);
+});
+
+test("ChatUseCase：waitForIdle 同时检查 status 与 runStatus，jamFailure 识别 runStatus=failed", async () => {
+  const { app } = makeApp();
+  let calls = 0;
+  app.getJam = async () => {
+    calls += 1;
+    return calls === 1
+      ? { id: "jam_1", status: "idle", runStatus: "running" }
+      : { id: "jam_1", status: "idle", runStatus: "idle" };
+  };
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations: new ConversationRegistry() });
+  assert.equal(await chat.waitForIdle("jwt", "org_1", "jam_1"), true);
+  assert.equal(calls, 2);
+
+  app.getJam = async () => ({ id: "jam_1", status: "idle", runStatus: "failed" });
+  app.getJamEvents = async () => [{ kind: "error", payload: { code: "rate_limited", message: "slow" } }];
+  const failure = await chat.jamFailure("jwt", "org_1", "jam_1");
+  assert.equal(failure.kind, "rate_limited");
 });

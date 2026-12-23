@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CapyAuthPlugin } from "../index.mjs";
 
+process.env.MAGPIE_CAPY_THREAD_PERSIST = "0";
+
 function jsonResponse(value, status = 200) {
   return new Response(JSON.stringify(value), {
     status,

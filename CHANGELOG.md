@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.2 — 2026-12-23
+
+**线程复用持久化与参考实现对齐**
+
+- 线程复用与 `previous_response_id` 映射按账号持久化到状态目录（`threads-<account>.json`，目录 0700 / 文件 0600，原子替换）；插件重启后仍可继续复用原 Capy 线程与响应 id，过期条目自动丢弃。`MAGPIE_CAPY_THREAD_PERSIST=0` 可关闭持久化。
+- 会话键加入客户端指纹（路由 + `Originator` + `User-Agent`），不同客户端即使共用同一个会话头也不会串到同一条 Capy 线程；`previous_response_id` 查询增加账号/组织范围校验。
+- 线程空闲判断同时检查 `status` 与 `runStatus`（`status=idle` 但 `runStatus=running` 时继续等待），`jamFailure` 也识别 `runStatus=failed`。
+- `POST /app/orgs/{orgId}/jams/{jamId}/message` 载荷对齐真实客户端：显式发送 `mentions: []`、`model: null`、`files: null`、`editOf: null`、`switchTo: null`、`retryOf: null`，并在缺少 `clientKey` 时生成 UUID。
+- 参考实现对照：`zuiyi233/capy2api`（持久化会话/响应映射、客户端指纹、`runStatus` 空闲判断、显式 null 字段）、`pingmike2/capy-magpie`（side-thread 与 `jams/delete`）、`grokboot/magpie-capy`（官方公开 API 子代理观测路径）、`techysy/10router`（按凭据持久化 jam 与失效重建）；仅参考行为，未复制代码，详见 `NOTICE.md` 与 `docs/internals.md`。
+
 ## 0.2.1 — 2026-12-23
 
 **Responses 会话复用附件保护**

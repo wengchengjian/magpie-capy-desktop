@@ -19,6 +19,8 @@ import * as entry from "../index.mjs"
 import { _internal } from "../index.mjs"
 import { usage, usageWindow } from "../src/quota.mjs"
 
+process.env.MAGPIE_CAPY_THREAD_PERSIST = "0"
+
 const { CapyAuthPlugin } = entry
 
 test("requestHeader/decodeHeaderPath：读取并解码 x-magpie-work-dir", () => {
