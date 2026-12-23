@@ -43,6 +43,7 @@ import { ConversationRegistry } from "./src/capy/application/conversation.mjs"
 import { WorkspaceResolver } from "./src/capy/application/workspace-target.mjs"
 import { MinimalVariantGate } from "./src/capy/application/minimal-gate.mjs"
 import { NativeToolGuard } from "./src/capy/application/native-tool-guard.mjs"
+import { ToolBridgeHub } from "./src/capy/application/tool-bridge.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
@@ -334,7 +335,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   })
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const nativeToolGuard = new NativeToolGuard()
-  const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace, nativeToolGuard })
+  const toolBridge = new ToolBridgeHub()
+  const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace, nativeToolGuard, toolBridge })
   const device = new DeviceUseCase(runtime)
   const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger) })
   const catalog = new CatalogUseCase({
@@ -355,6 +357,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     tools,
     toolsEnabled,
     nativeToolGuard,
+    toolBridge,
     realtime,
     conversations,
     reuseEnabled,
@@ -729,7 +732,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   const sniffed = await sniffToolPrefix(events, allowedNames, undefined, () => { run.toolCallDetected = true })
                   if (sniffed.kind === "tool") {
                     const calls = sniffed.calls.map((call) => ({
-                      id: `call_${ids.ulid()}`,
+                      id: typeof call.id === "string" && call.id ? call.id : `call_${ids.ulid()}`,
                       name: call.name,
                       arguments: call.arguments,
                     }))

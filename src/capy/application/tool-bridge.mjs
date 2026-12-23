@@ -1,0 +1,728 @@
+import { createHash, randomUUID } from "node:crypto";
+import { JamSession } from "./jam-session.mjs";
+
+const BRIDGEABLE = new Set(["bash", "read", "write", "edit", "apply_patch", "file_read", "file_write", "mcp_call"]);
+
+const KIND_OF = {
+  bash: "run",
+  shell: "run",
+  read: "read",
+  file_read: "read",
+  write: "write",
+  file_write: "write",
+  edit: "edit",
+  apply_patch: "patch",
+  mcp_call: "mcp"
+};
+
+const ALIASES = {
+  run: ["execute_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "exec", "command", "execute", "run"],
+  read: ["read_file", "file_read", "view_file", "read_text_file", "open_file", "cat", "read", "view"],
+  write: ["write_file", "file_write", "create_file", "write_to_file", "save_file", "write_file_content", "write"],
+  edit: ["edit_file", "replace_in_file", "str_replace_editor", "str_replace", "edit", "modify_file"],
+  patch: ["apply_patch", "patch_file", "patch"]
+};
+
+const KEYWORDS = {
+  run: { hit: /(exec|command|shell|bash|terminal)/u, miss: /(read|write|edit|patch|list|glob|search)/u },
+  read: { hit: /(read|cat|view|open|load|head|tail)/u, miss: /(write|save|create|edit|patch|replace|delete|remove)/u },
+  write: { hit: /(write|save|create|put|append)/u, miss: /(read|edit|patch|replace|delete|remove|list)/u },
+  edit: { hit: /(edit|replace|modify|update|str_replace)/u, miss: /(read|write|create|delete|remove|list)/u },
+  patch: { hit: /(patch|diff)/u, miss: /(read|write|create|delete|remove|list)/u }
+};
+
+const ARG_KEYS = {
+  command: ["command", "cmd", "shell_command", "script", "input", "code", "command_line"],
+  path: ["path", "file_path", "filepath", "filename", "file", "target_file", "absolute_path"],
+  content: ["content", "text", "file_text", "contents", "new_content", "data"],
+  old: ["old_string", "oldString", "old_text", "oldText", "find", "search", "pattern"],
+  new: ["new_string", "newString", "new_text", "newText", "replace", "replacement", "replace_with"],
+  patch: ["patch", "diff", "patch_text", "input"],
+  offset: ["offset", "start_line", "startLine", "from"],
+  limit: ["limit", "lines", "num_lines", "numLines", "count", "to"],
+  timeout: ["timeout", "timeout_ms", "timeoutMs"],
+  cwd: ["cwd", "workdir", "working_directory", "directory"]
+};
+
+const REQUIRED_NONEMPTY = /(path|file|command|cmd|old|patch|query|name)/iu;
+
+function normalizeName(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+    .replace(/[^a-z0-9]+/gu, "_")
+    .replace(/^_+|_+$/gu, "");
+}
+
+function sha256Of(text) {
+  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
+
+function ok(result) {
+  return { status: "succeeded", result };
+}
+
+function fail(code, message) {
+  return { status: "failed", error: { code, message } };
+}
+
+function failureResult(message) {
+  return { kind: "failure", message: String(message ?? "工具执行失败"), isError: true };
+}
+
+export function parseClientTools(tools) {
+  if (!Array.isArray(tools))
+    return [];
+  const out = [];
+  for (const entry of tools) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry))
+      continue;
+    if (entry.type !== undefined && entry.type !== "function")
+      continue;
+    const fn = entry.function && typeof entry.function === "object" && !Array.isArray(entry.function) ? entry.function : entry;
+    const name = typeof fn.name === "string" ? fn.name.trim() : "";
+    if (!name)
+      continue;
+    out.push({
+      name,
+      description: typeof fn.description === "string" ? fn.description : "",
+      parameters: fn.parameters && typeof fn.parameters === "object" && !Array.isArray(fn.parameters)
+        ? fn.parameters
+        : { type: "object", properties: {} }
+    });
+  }
+  return out;
+}
+
+export function forcedToolName(toolChoice) {
+  if (!toolChoice || typeof toolChoice !== "object")
+    return "";
+  const value = toolChoice;
+  if (typeof value.function?.name === "string")
+    return value.function.name.trim();
+  if (typeof value.name === "string")
+    return value.name.trim();
+  return "";
+}
+
+export function isBridgeableHandler(handler) {
+  return BRIDGEABLE.has(String(handler ?? ""));
+}
+
+function toolKindOf(handler) {
+  return KIND_OF[handler] ?? null;
+}
+
+function propertiesOf(tool) {
+  const parameters = tool?.parameters;
+  if (!parameters || typeof parameters !== "object")
+    return null;
+  const properties = parameters.properties;
+  return properties && typeof properties === "object" && !Array.isArray(properties) ? properties : null;
+}
+
+function pickKey(properties, candidates, fallback) {
+  if (!properties)
+    return fallback;
+  for (const candidate of candidates) {
+    if (Object.hasOwn(properties, candidate))
+      return candidate;
+  }
+  return fallback;
+}
+
+function matchClientTool(handler, params, clientTools) {
+  if (!Array.isArray(clientTools) || clientTools.length === 0)
+    return null;
+  if (handler === "mcp_call") {
+    const name = typeof params?.name === "string" ? params.name.trim() : "";
+    if (!name)
+      return null;
+    const exact = clientTools.find((tool) => tool.name === name);
+    if (exact)
+      return { tool: exact, kind: "mcp" };
+    const normalized = normalizeName(name);
+    const folded = clientTools.find((tool) => normalizeName(tool.name) === normalized);
+    return folded ? { tool: folded, kind: "mcp" } : null;
+  }
+  const kind = toolKindOf(handler);
+  if (!kind)
+    return null;
+  const kindOfTool = (tool) => tool.name === "execute" ? "execute" : kind;
+  const exact = clientTools.find((tool) => tool.name === handler);
+  if (exact)
+    return { tool: exact, kind: kindOfTool(exact) };
+  const aliases = ALIASES[kind] ?? [];
+  for (const alias of aliases) {
+    const hit = clientTools.find((tool) => normalizeName(tool.name) === alias);
+    if (hit)
+      return { tool: hit, kind: kindOfTool(hit) };
+  }
+  const keyword = KEYWORDS[kind];
+  if (keyword) {
+    for (const tool of clientTools) {
+      const name = normalizeName(tool.name);
+      if (keyword.miss && keyword.miss.test(name))
+        continue;
+      if (keyword.hit.test(name))
+        return { tool, kind: kindOfTool(tool) };
+    }
+    for (const tool of clientTools) {
+      const description = normalizeName(tool.description);
+      if (!description)
+        continue;
+      if (keyword.miss && keyword.miss.test(description))
+        continue;
+      if (keyword.hit.test(description))
+        return { tool, kind: kindOfTool(tool) };
+    }
+  }
+  const execute = clientTools.find((tool) => tool.name === "execute");
+  return execute ? { tool: execute, kind: "execute" } : null;
+}
+
+export function rewriteCapyTools(code) {
+  return String(code ?? "")
+    .replaceAll("tools.capy.bash", "tools.shell")
+    .replaceAll("tools.capy.shell", "tools.shell")
+    .replaceAll("tools.capy.", "tools.");
+}
+
+export function nativeToolCode(handler, params) {
+  const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+  if (handler === "bash" || handler === "shell") {
+    const mapped = { ...args };
+    if (mapped.timeoutSeconds !== undefined && mapped.timeout === undefined) {
+      const seconds = Number(mapped.timeoutSeconds);
+      if (Number.isFinite(seconds) && seconds > 0)
+        mapped.timeout = seconds * 1000;
+    }
+    delete mapped.timeoutSeconds;
+    return `return await tools.shell(${JSON.stringify(mapped)});`;
+  }
+  if (handler === "read" || handler === "file_read")
+    return `return await tools.read(${JSON.stringify(args)});`;
+  if (handler === "edit")
+    return `return await tools.edit(${JSON.stringify(args)});`;
+  if (handler === "write" || handler === "file_write")
+    return `return await tools.write(${JSON.stringify(args)});`;
+  if (handler === "apply_patch")
+    return `return await tools.apply_patch(${JSON.stringify(args)});`;
+  if (handler === "websearch")
+    return `return await tools.websearch(${JSON.stringify(args)});`;
+  if (handler === "generate_image")
+    return `return await tools.generate_image(${JSON.stringify(args)});`;
+  if (handler === "generate_video")
+    return `return await tools.generate_video(${JSON.stringify(args)});`;
+  if (handler === "mcp_call") {
+    const name = typeof args.name === "string" ? args.name.trim() : "";
+    if (/^[A-Za-z0-9_.-]+$/u.test(name) && (name.startsWith("github.") || name.startsWith("opencode.") || name.includes("."))) {
+      const callArgs = args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments) ? args.arguments : {};
+      return `return await tools.${name}(${JSON.stringify(callArgs)});`;
+    }
+    return "";
+  }
+  if (/^(?:github|opencode)\.[A-Za-z0-9_.-]+$/u.test(handler))
+    return `return await tools.${handler}(${JSON.stringify(args)});`;
+  return "";
+}
+
+function buildArguments(handler, params, tool) {
+  const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+  const kind = toolKindOf(handler);
+  if (kind === "mcp")
+    return args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments) ? args.arguments : {};
+  if (tool.name === "execute") {
+    const code = nativeToolCode(handler, args);
+    return code ? { code } : null;
+  }
+  const properties = propertiesOf(tool);
+  if (kind === "run") {
+    const command = args.command ?? args.cmd ?? args.script ?? "";
+    const out = { [pickKey(properties, ARG_KEYS.command, "command")]: String(command) };
+    if (args.timeoutSeconds !== undefined || args.timeout !== undefined) {
+      const timeout = args.timeout ?? (Number(args.timeoutSeconds) > 0 ? Number(args.timeoutSeconds) * 1000 : undefined);
+      if (timeout !== undefined)
+        out[pickKey(properties, ARG_KEYS.timeout, "timeout")] = timeout;
+    }
+    if (args.cwd !== undefined || args.workdir !== undefined) {
+      const cwd = args.cwd ?? args.workdir;
+      if (cwd !== undefined)
+        out[pickKey(properties, ARG_KEYS.cwd, "cwd")] = String(cwd);
+    }
+    return out;
+  }
+  if (kind === "read") {
+    const out = { [pickKey(properties, ARG_KEYS.path, "path")]: String(args.path ?? args.file_path ?? "") };
+    if (typeof args.offset === "number")
+      out[pickKey(properties, ARG_KEYS.offset, "offset")] = args.offset;
+    if (typeof args.limit === "number")
+      out[pickKey(properties, ARG_KEYS.limit, "limit")] = args.limit;
+    return out;
+  }
+  if (kind === "write") {
+    return {
+      [pickKey(properties, ARG_KEYS.path, "path")]: String(args.path ?? args.file_path ?? ""),
+      [pickKey(properties, ARG_KEYS.content, "content")]: String(args.content ?? "")
+    };
+  }
+  if (kind === "edit") {
+    const out = {
+      [pickKey(properties, ARG_KEYS.path, "path")]: String(args.path ?? args.file_path ?? ""),
+      [pickKey(properties, ARG_KEYS.old, "old_string")]: String(args.oldString ?? args.old_string ?? ""),
+      [pickKey(properties, ARG_KEYS.new, "new_string")]: String(args.newString ?? args.new_string ?? "")
+    };
+    if (args.replaceAll === true || args.replace_all === true)
+      out[pickKey(properties, ["replace_all", "replaceAll"], "replace_all")] = true;
+    return out;
+  }
+  if (kind === "patch") {
+    return { [pickKey(properties, ARG_KEYS.patch, "patch")]: String(args.patchText ?? args.patch ?? args.diff ?? "") };
+  }
+  return args;
+}
+
+function missingRequired(args, tool) {
+  const required = Array.isArray(tool?.parameters?.required) ? tool.parameters.required : [];
+  for (const key of required) {
+    if (typeof key !== "string" || !key)
+      continue;
+    const value = args?.[key];
+    if (value === undefined || value === null)
+      return key;
+    if (typeof value === "string" && value.trim() === "" && REQUIRED_NONEMPTY.test(key))
+      return key;
+  }
+  return "";
+}
+
+export function buildClientCall(handler, params, tool) {
+  const args = buildArguments(handler, params, tool);
+  if (!args)
+    return { error: `无法把 ${handler} 映射到客户端工具 ${tool.name}` };
+  const missing = missingRequired(args, tool);
+  if (missing)
+    return { error: `调用 ${tool.name} 缺少必需参数 ${missing}` };
+  return { call: { name: tool.name, arguments: JSON.stringify(args) } };
+}
+
+function patchPaths(patchText) {
+  const added = [];
+  const modified = [];
+  const deleted = [];
+  const moved = [];
+  const lines = String(patchText ?? "").split(/\r?\n/u);
+  let current = "";
+  for (const line of lines) {
+    const add = /^\*\*\* Add File:\s*(.+)$/u.exec(line);
+    if (add) {
+      current = add[1].trim();
+      if (current)
+        added.push(current);
+      continue;
+    }
+    const update = /^\*\*\* Update File:\s*(.+)$/u.exec(line);
+    if (update) {
+      current = update[1].trim();
+      if (current)
+        modified.push(current);
+      continue;
+    }
+    const del = /^\*\*\* Delete File:\s*(.+)$/u.exec(line);
+    if (del) {
+      current = del[1].trim();
+      if (current)
+        deleted.push(current);
+      continue;
+    }
+    const move = /^\*\*\* Move to:\s*(.+)$/u.exec(line);
+    if (move && current) {
+      const to = move[1].trim();
+      if (to)
+        moved.push({ from: current, to });
+    }
+  }
+  return { added, modified, deleted, moved };
+}
+
+export function shapeClientResult(handler, params, content, isError = false) {
+  const text = typeof content === "string" ? content : content == null ? "" : String(content);
+  const error = isError === true;
+  const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+  if (handler === "bash" || handler === "shell") {
+    return {
+      kind: "bash",
+      stdout: text,
+      stderr: error ? text : "",
+      exitCode: error ? 1 : 0,
+      durationMs: 0,
+      timedOut: false,
+      isError: error
+    };
+  }
+  if (handler === "read") {
+    return {
+      kind: "read",
+      content: text,
+      offset: Number.isFinite(Number(args.offset)) && Number(args.offset) > 0 ? Number(args.offset) : 1,
+      totalLines: text ? text.split(/\r?\n/u).length : 0,
+      isError: error
+    };
+  }
+  if (handler === "write") {
+    if (error)
+      return failureResult(text || "写入失败");
+    const contentText = typeof args.content === "string" ? args.content : text;
+    return {
+      kind: "write",
+      path: String(args.path ?? ""),
+      bytes: Buffer.byteLength(contentText, "utf8"),
+      sha256: sha256Of(contentText),
+      isError: false
+    };
+  }
+  if (handler === "edit") {
+    if (error)
+      return failureResult(text || "编辑失败");
+    return {
+      kind: "edit",
+      path: String(args.path ?? ""),
+      replacements: 1,
+      isError: false
+    };
+  }
+  if (handler === "apply_patch") {
+    if (error)
+      return failureResult(text || "补丁应用失败");
+    const paths = patchPaths(args.patchText ?? args.patch ?? "");
+    return {
+      kind: "apply_patch",
+      added: paths.added,
+      modified: paths.modified,
+      deleted: paths.deleted,
+      moved: paths.moved,
+      isError: false
+    };
+  }
+  if (handler === "file_read") {
+    if (error && /not found|no such file|missing/iu.test(text))
+      return { kind: "missing", isError: false };
+    return {
+      kind: "read",
+      path: String(args.path ?? ""),
+      content: { text },
+      sha: sha256Of(text),
+      isError: error
+    };
+  }
+  if (handler === "file_write") {
+    if (error)
+      return failureResult(text || "写入失败");
+    const contentText = typeof args.content === "string" ? args.content : text;
+    return {
+      kind: "written",
+      sha: sha256Of(contentText),
+      bytes: Buffer.byteLength(contentText, "utf8"),
+      isError: false
+    };
+  }
+  if (handler === "mcp_call") {
+    return {
+      kind: "result",
+      content: [{ type: "text", text }],
+      isError: error
+    };
+  }
+  return failureResult(text || "工具执行失败");
+}
+
+export class ToolBridgeHub {
+  contexts = new Map();
+  pendingByCall = new Map();
+  pendingByInvocation = new Map();
+  resultsByInvocation = new Map();
+  sessions = new Map();
+  batchMs;
+  waitMs;
+  now;
+  constructor(options = {}) {
+    this.batchMs = Math.max(1, options.batchMs ?? 100);
+    this.waitMs = Math.max(1000, options.waitMs ?? 300000);
+    this.now = options.now ?? (() => Date.now());
+  }
+  register(jamId, context = {}) {
+    if (!jamId)
+      return null;
+    const existing = this.contexts.get(jamId);
+    const merged = {
+      jamId,
+      clientTools: Array.isArray(context.clientTools) && context.clientTools.length > 0
+        ? context.clientTools
+        : existing?.clientTools ?? [],
+      toolChoice: context.toolChoice !== undefined ? context.toolChoice : existing?.toolChoice,
+      parallel: context.parallel !== undefined ? context.parallel : existing?.parallel ?? true,
+      onHeld: context.onHeld ?? existing?.onHeld,
+      onTimeout: context.onTimeout ?? existing?.onTimeout,
+      interrupt: context.interrupt ?? existing?.interrupt,
+      roundCalls: existing?.roundCalls ?? [],
+      batchTimer: existing?.batchTimer ?? null,
+      toolTimer: existing?.toolTimer ?? null,
+      pending: existing?.pending ?? new Map(),
+      pendingEvents: existing?.pendingEvents ?? [],
+      closed: false
+    };
+    this.contexts.set(jamId, merged);
+    const session = this.sessions.get(jamId);
+    if (session && !session.closed)
+      this.flushPendingEvents(merged, session);
+    return merged;
+  }
+  contextOf(jamId) {
+    return this.contexts.get(jamId);
+  }
+  hasPending(jamId) {
+    const context = this.contexts.get(jamId);
+    return Boolean(context && context.pending.size > 0);
+  }
+  pendingFor(jamId) {
+    const context = this.contexts.get(jamId);
+    return context ? [...context.pending.values()] : [];
+  }
+  findByCallId(callId) {
+    return this.pendingByCall.get(callId) ?? null;
+  }
+  findByInvocationId(invocationId) {
+    return this.pendingByInvocation.get(invocationId) ?? null;
+  }
+  flushPendingEvents(context, session) {
+    if (!context || !session)
+      return;
+    const events = context.pendingEvents.splice(0);
+    for (const event of events)
+      session.push(event);
+  }
+  emitHeld(context, event) {
+    if (!context)
+      return;
+    const session = this.sessions.get(context.jamId);
+    if (session && !session.closed)
+      session.push(event);
+    else
+      context.pendingEvents.push(event);
+  }
+  scheduleBatch(context) {
+    if (context.batchTimer)
+      return;
+    context.batchTimer = setTimeout(() => {
+      context.batchTimer = null;
+      const calls = context.roundCalls.splice(0).map((entry) => entry.call);
+      if (calls.length === 0)
+        return;
+      this.emitHeld(context, { type: "held_tool", calls });
+    }, this.batchMs);
+    context.batchTimer.unref?.();
+  }
+  flushHeld(jamId) {
+    const context = this.contexts.get(jamId);
+    if (!context)
+      return [];
+    if (context.batchTimer) {
+      clearTimeout(context.batchTimer);
+      context.batchTimer = null;
+    }
+    return context.roundCalls.splice(0).map((entry) => entry.call);
+  }
+  hold(jamId, invocation) {
+    const context = this.contexts.get(jamId);
+    if (!context || context.closed)
+      return { held: false };
+    const handler = String(invocation?.handler ?? "");
+    const params = invocation?.params && typeof invocation.params === "object" && !Array.isArray(invocation.params) ? invocation.params : {};
+    if (!BRIDGEABLE.has(handler))
+      return { held: false };
+    const mapped = matchClientTool(handler, params, context.clientTools);
+    if (!mapped) {
+      if (context.clientTools.length > 0) {
+        const names = context.clientTools.map((tool) => tool.name).join(", ");
+        return {
+          held: false,
+          refusal: failureResult(`客户端没有声明能承接 ${handler} 的工具（已声明：${names}）。本轮不会在本机执行该工具；请改用客户端声明的工具，或直接回答。`)
+        };
+      }
+      return { held: false };
+    }
+    const choice = context.toolChoice;
+    if (choice === "none")
+      return { held: false, refusal: failureResult("本轮 tool_choice=none，不允许调用工具。请直接用文本回答。") };
+    const forced = forcedToolName(choice);
+    if (forced && mapped.tool.name !== forced)
+      return { held: false, refusal: failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${mapped.tool.name}。`) };
+    if (context.parallel === false && context.pending.size > 0)
+      return { held: false, refusal: failureResult("parallel_tool_calls=false，本轮只发一个调用。") };
+    const built = buildClientCall(handler, params, mapped.tool);
+    if (built.error)
+      return { held: false, refusal: failureResult(built.error) };
+    const callId = `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
+    const call = { id: callId, ...built.call };
+    const pending = {
+      callId,
+      invocationId: typeof invocation?.invocationId === "string" ? invocation.invocationId : "",
+      jamId,
+      streamId: invocation?.streamId,
+      handler,
+      params,
+      call,
+      respond: invocation?.respond,
+      waiters: [],
+      createdAt: this.now(),
+      settled: false
+    };
+    context.pending.set(callId, pending);
+    this.pendingByCall.set(callId, pending);
+    if (pending.invocationId)
+      this.pendingByInvocation.set(pending.invocationId, pending);
+    context.roundCalls.push({ callId, call });
+    if (!context.toolTimer) {
+      context.toolTimer = setTimeout(() => {
+        context.toolTimer = null;
+        this.handleTimeout(jamId);
+      }, this.waitMs);
+      context.toolTimer.unref?.();
+    }
+    this.scheduleBatch(context);
+    return { held: true, callId };
+  }
+  finish(pending, result) {
+    if (!pending || pending.settled)
+      return;
+    pending.settled = true;
+    const context = this.contexts.get(pending.jamId);
+    context?.pending.delete(pending.callId);
+    if (context && context.pending.size === 0 && context.toolTimer) {
+      clearTimeout(context.toolTimer);
+      context.toolTimer = null;
+    }
+    this.pendingByCall.delete(pending.callId);
+    if (pending.invocationId)
+      this.pendingByInvocation.delete(pending.invocationId);
+    const envelope = ok(result);
+    try {
+      pending.respond?.(envelope);
+    } catch {}
+    for (const waiter of pending.waiters.splice(0)) {
+      try {
+        waiter(envelope);
+      } catch {}
+    }
+    if (pending.invocationId) {
+      this.resultsByInvocation.set(pending.invocationId, { envelope, at: this.now() });
+      if (this.resultsByInvocation.size > 256) {
+        const oldest = this.resultsByInvocation.keys().next().value;
+        if (oldest !== undefined)
+          this.resultsByInvocation.delete(oldest);
+      }
+    }
+  }
+  waitForInvocation(invocationId, respond) {
+    if (!invocationId)
+      return { held: false };
+    const pending = this.pendingByInvocation.get(invocationId);
+    if (pending) {
+      pending.waiters.push(respond);
+      return { held: true };
+    }
+    const cached = this.resultsByInvocation.get(invocationId);
+    if (cached) {
+      try {
+        respond(cached.envelope);
+      } catch {}
+      return { held: true, cached: true };
+    }
+    return { held: false };
+  }
+  settle(jamId, toolCallId, result) {
+    const pending = this.pendingByCall.get(toolCallId);
+    if (!pending || pending.jamId !== jamId)
+      return false;
+    this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content ?? "", result?.isError === true));
+    return true;
+  }
+  fail(jamId, toolCallId, message) {
+    const pending = this.pendingByCall.get(toolCallId);
+    if (!pending || pending.jamId !== jamId)
+      return false;
+    this.finish(pending, failureResult(message));
+    return true;
+  }
+  failAll(jamId, message) {
+    const context = this.contexts.get(jamId);
+    if (!context)
+      return 0;
+    let count = 0;
+    for (const pending of [...context.pending.values()]) {
+      this.finish(pending, failureResult(message));
+      count += 1;
+    }
+    return count;
+  }
+  unregister(jamId, message = "工具桥已关闭") {
+    const context = this.contexts.get(jamId);
+    if (!context)
+      return;
+    this.failAll(jamId, message);
+    if (context.batchTimer) {
+      clearTimeout(context.batchTimer);
+      context.batchTimer = null;
+    }
+    if (context.toolTimer) {
+      clearTimeout(context.toolTimer);
+      context.toolTimer = null;
+    }
+    context.closed = true;
+    this.contexts.delete(jamId);
+  }
+  cancel(jamId, message = "调用方已取消") {
+    this.failAll(jamId, message);
+    this.unregister(jamId, message);
+    this.closeSession(jamId);
+  }
+  sessionFor(jamId, options = {}) {
+    const existing = this.sessions.get(jamId);
+    if (existing && !existing.closed)
+      return existing;
+    const session = new JamSession({
+      jamId,
+      realtime: options.realtime,
+      token: options.token,
+      refreshToken: options.refreshToken
+    });
+    this.sessions.set(jamId, session);
+    session.start();
+    const context = this.contexts.get(jamId);
+    if (context)
+      this.flushPendingEvents(context, session);
+    return session;
+  }
+  sessionOf(jamId) {
+    const session = this.sessions.get(jamId);
+    return session && !session.closed ? session : null;
+  }
+  closeSession(jamId) {
+    const session = this.sessions.get(jamId);
+    if (!session)
+      return;
+    this.sessions.delete(jamId);
+    session.close();
+  }
+  handleTimeout(jamId) {
+    const context = this.contexts.get(jamId);
+    this.failAll(jamId, "调用方没有在时限内回传工具结果，请重新发起。");
+    try {
+      context?.onTimeout?.();
+    } catch {}
+    this.unregister(jamId, "工具调用等待超时");
+    this.closeSession(jamId);
+  }
+}
+
+export { BRIDGEABLE, matchClientTool };

@@ -104,7 +104,7 @@ export function confine(root, raw, options = {}) {
 export function assertNoSymlinkEscape(root, raw, options = {}) {
   return confine(root, raw, { ...options, denySymlinkTarget: true });
 }
-export const WORKTREE_ROOT_HEADERS = ["x-capy-jam-id", "x-capy-thread-id"];
+export const WORKTREE_ROOT_HEADERS = ["x-capy-jam-id", "x-capy-thread-id", "x-capy-thread"];
 const ROOT_TTL_MS = 30 * 60000;
 const ROOT_CAPACITY = 64;
 function headerValue(headers, name) {

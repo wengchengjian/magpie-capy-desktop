@@ -352,7 +352,7 @@ export function encodeChatStream(events, meta, usage, onCancel) {
           const calls = Array.isArray(event.calls) ? event.calls : [];
           if (calls.length > 0) {
             const mapped = calls.map((call, index) => ({
-              id: `call_${meta.id}_${index}`,
+              id: typeof call.id === "string" && call.id ? call.id : `call_${meta.id}_${index}`,
               name: call.name,
               arguments: call.arguments,
             }));

@@ -522,7 +522,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
             const call = calls[index];
             const outputIndex = nextIndex++;
             const itemId = `fc_${meta.id}_${outputIndex}`;
-            const callId = `call_${meta.id}_${outputIndex}`;
+            const callId = typeof call.id === "string" && call.id ? call.id : `call_${meta.id}_${outputIndex}`;
             const withId = { id: callId, name: call.name, arguments: call.arguments };
             const item = functionCallItem(itemId, withId);
             toolText += `${call.name}${call.arguments}`;

@@ -206,7 +206,7 @@ export class RealtimeClient {
   }
 
   async* stream(options) {
-    const { token, refreshToken, jamId, signal } = options;
+    const { token, refreshToken, jamId, signal, onSubscribed } = options;
     const scopes = Array.isArray(options.scopes)
       ? [...new Set(options.scopes.filter((scope) => typeof scope === "string" && scope.trim()).map((scope) => scope.trim()))]
       : [];
@@ -561,6 +561,9 @@ export class RealtimeClient {
       if (type === "subscribed") {
         subscribed = true;
         this.unavailableUntil = 0;
+        try {
+          onSubscribed?.();
+        } catch {}
         return;
       }
       if (type === "delta") {

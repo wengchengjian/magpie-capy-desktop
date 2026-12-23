@@ -31,14 +31,14 @@ export function derivedSeed(messages) {
   return digest(`${systems.join("\0")}\0${text}`).slice(0, 24);
 }
 
-export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conversation = {}, messages = [] }) {
+export function conversationKeyOf({ accountKey, orgId, modelId, targetKey, conversation = {}, messages = [], allowShort = false }) {
   const sessionId = clean(conversation.sessionId);
   const subagentId = clean(conversation.subagentId);
   const parentSubagentId = clean(conversation.parentSubagentId);
   const conversationId = clean(conversation.conversationId);
   const clientFingerprint = clean(conversation.clientFingerprint);
   const declared = Boolean(sessionId || subagentId || conversationId || conversation.declared);
-  if (!declared && messages.length < 3)
+  if (!declared && !allowShort && messages.length < 3)
     return "";
   const parts = [
     String(accountKey ?? ""),
@@ -104,6 +104,7 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
     prefixHash: clean(raw.prefixHash),
     toolHash: clean(raw.toolHash),
     needsProbe: raw.needsProbe === true,
+    heldTool: raw.heldTool === true,
     lastUsed,
     busy: false,
     dropped: false,
@@ -217,6 +218,7 @@ export class ConversationRegistry {
         prefixHash: entry.prefixHash ?? "",
         toolHash: entry.toolHash ?? "",
         needsProbe: entry.needsProbe === true,
+        heldTool: entry.heldTool === true,
         lastUsed: entry.lastUsed,
         generation: entry.generation,
       });

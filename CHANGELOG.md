@@ -3,6 +3,18 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.0 — 2026-12-23
+
+**hold/settle 工具桥：同一 jam 续轮，不再 interrupt 重建线程**
+
+- 设备隧道 `/v1/invocations` 改为 hold/settle：模型调用 `bash`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 时，插件挂起设备调用并把它映射成客户端 `tool_calls` 返回；下一轮客户端回传 `role: tool` 结果后，插件把结果整形为 Capy 设备 handler 的真实 schema 并回填给挂起的调用，同一个 jam 继续执行，不再 `interrupt` 线程、不再丢弃复用绑定。
+- 新增 `ToolBridgeHub` 与 `JamSession`：按 jam 维护客户端工具、`tool_choice`、`parallel_tool_calls` 与 pending 调用；`tool_choice=none`、指定工具不匹配、`parallel_tool_calls=false` 的第二个调用、缺少必需参数、客户端未声明可承接工具时返回明确的失败结果；等待超时自动失败 pending、丢弃线程并 `interrupt`。
+- 工具名/参数/结果映射：支持精确名、常见别名、关键词与 `execute` 兜底；`bash`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 的参数按客户端 schema 映射；结果按 Capy 设备 handler 形状整形（`bash`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call`）。
+- `execute` 仍是云端工具：模型调用 `execute` 时不再直接外抛；其内部 `tools.capy.bash` 等设备调用会被 hold 并映射到客户端声明的 `execute` 代码（`tools.capy.*` 改写为客户端 `tools.*`）。非设备工具（如 `wait`/`websearch`）保留延迟回退转换，并遵守 `tool_choice`。
+- 设备隧道识别 `x-capy-thread` 作为 jam id；`GET /v1/invocations/<id>` 长轮询与 `POST /v1/invocations/<id>/cancel` 已接入；`call.id` 在 Chat Completions、Responses 流式/非流式与 `sniffToolPrefix` 路径中保留，下一轮 `role: tool` 能精确匹配挂起的调用。
+- 线程复用条目新增 `heldTool` 并持久化；工具调用首轮即使对话只有 system+user 也会绑定短会话键，下一轮 `role: tool` 能复用同一 jam；续轮完成或失败后清理工具桥上下文与 `NativeToolGuard`。
+- 新增 `tests/capy-tool-bridge.test.mjs`（11 条）：工具映射/参数/结果整形、`tool_choice`/`parallel`/缺参拒绝、超时清理、`JamSession`、设备隧道 hold/settle/GET/cancel/refusal、ChatUseCase 首轮 hold 与下一轮 settle 同一 jam 续轮、`execute` 映射、`tool_choice=none` 文本继续。
+
 ## 0.2.10 — 2026-12-23
 
 **非流式原生工具调用修复**

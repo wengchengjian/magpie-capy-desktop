@@ -1,9 +1,10 @@
 import { accountKey } from "../domain/account.mjs";
-import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT } from "../domain/chat.mjs";
+import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from "../domain/chat.mjs";
 import { CapyError, isAccountSuspended } from "../domain/errors.mjs";
 import { DeviceUseCase } from "./device.mjs";
 import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
+import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, rewriteCapyTools } from "./tool-bridge.mjs";
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
 const STALE_PROBE_MS = 90_000;
@@ -32,13 +33,49 @@ export class ChatUseCase {
       .resolve(session, jwt, run.workDir, run.signal, { headlessDeviceId })
       .catch(() => undefined);
   }
+  registerBridgeContext(jamId, session, jwt, request, clientTools, reason) {
+    const hub = this.options.toolBridge;
+    if (!hub || !jamId)
+      return null;
+    const context = hub.register(jamId, {
+      clientTools,
+      toolChoice: request.toolChoice,
+      parallel: request.parallelToolCalls !== false,
+      onTimeout: () => {
+        this.dropThreadForJam(jamId);
+        void this.interruptJamForTimeout(session, jamId);
+      }
+    });
+    const names = (context?.clientTools ?? clientTools).map((tool) => tool.name);
+    const blockReason = names.length > 0
+      ? `Capy 内置工具在本轮已禁用：客户端提供了自己的工具（${names.join(", ")}），请通过 JSON 信封调用它们，不要调用 Capy 原生工具。`
+      : reason;
+    this.options.nativeToolGuard?.block(jamId, blockReason);
+    return context;
+  }
+  dropThreadForJam(jamId) {
+    const conversations = this.options.conversations;
+    if (!conversations || !jamId)
+      return;
+    for (const [key, entry] of [...conversations.entries]) {
+      if (entry.jamId === jamId)
+        conversations.dropIfCurrent(key, entry);
+    }
+  }
+  async interruptJamForTimeout(session, jamId) {
+    try {
+      const jwt = await this.sessionJwt(session);
+      await this.options.app.interruptJam(jwt, session.orgId, jamId, undefined, session.clientId);
+    } catch {}
+  }
   async* stream(session, request, run = {}) {
     const jwt = await this.sessionJwt(session, run.signal);
     const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
     const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
     const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
-    const clientToolNames = new Set((request.tools ?? []).map((tool) => tool?.function?.name).filter((name) => typeof name === "string" && name));
+    const clientTools = parseClientTools(request.tools ?? []);
+    const clientToolNames = new Set(clientTools.map((tool) => tool.name));
     const toolBridge = clientToolNames.size > 0;
     const nativeToolGuard = this.options.nativeToolGuard;
     const nativeToolBlockReason = toolBridge
@@ -47,6 +84,15 @@ export class ChatUseCase {
     const realtimeClient = this.options.realtime;
     const realtimeAvailable = Boolean(realtimeClient)
       && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable());
+    const toolBridgeHub = this.options.toolBridge;
+    let toolBridgeActive = Boolean(toolBridgeHub && clientTools.length > 0 && realtimeAvailable);
+    const pendingCallIdsOf = (jamId) => new Set((toolBridgeHub?.pendingFor(jamId) ?? []).map((pending) => pending.callId));
+    const matchedToolResultsOf = (messages, jamId) => {
+      const pending = pendingCallIdsOf(jamId);
+      if (pending.size === 0)
+        return [];
+      return (messages ?? []).filter((message) => message.role === "tool" && typeof message.toolCallId === "string" && pending.has(message.toolCallId));
+    };
     const reuseAllowed = Boolean(
       this.options.conversations
       && this.options.reuseEnabled !== false
@@ -114,7 +160,8 @@ export class ChatUseCase {
       }
       if (reuseEntry) {
         let alive = true;
-        if (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS)
+        const pendingToolResults = matchedToolResultsOf(request.messages, reuseEntry.jamId);
+        if (pendingToolResults.length === 0 && (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS))
           alive = await this.waitForIdle(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
         if (alive) {
           entry = reuseEntry;
@@ -161,6 +208,7 @@ export class ChatUseCase {
           targetKey,
           conversation: run.conversation,
           messages: request.messages,
+          allowShort: toolBridgeActive,
         });
         if (key) {
           acquired = await this.options.conversations.acquire(key, { waitMs: 1500 });
@@ -183,7 +231,8 @@ export class ChatUseCase {
                 && hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash);
             if (valid) {
               let alive = true;
-              if (candidate.needsProbe === true || this.options.clock.now() - candidate.lastUsed > STALE_PROBE_MS)
+              const pendingToolResults = matchedToolResultsOf(request.messages, candidate.jamId);
+              if (pendingToolResults.length === 0 && (candidate.needsProbe === true || this.options.clock.now() - candidate.lastUsed > STALE_PROBE_MS))
                 alive = await this.waitForIdle(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
               if (alive) {
                 entry = candidate;
@@ -222,8 +271,14 @@ export class ChatUseCase {
       const hasNonUser = deltaMessages.some((message) => message.role !== "user");
       return !hasNonUser && lastUserText(deltaMessages) ? lastUserText(deltaMessages) : buildDeltaPrompt(deltaMessages, 0);
     };
+    const matchedToolResults = reused && entry ? matchedToolResultsOf(deltaMessages, entry.jamId) : [];
+    const continuation = matchedToolResults.length > 0;
+    if (continuation && toolBridgeHub && realtimeAvailable)
+      toolBridgeActive = true;
     if (reused) {
-      if (entry.toolHash && !toolHash) {
+      if (continuation) {
+        prompt = "";
+      } else if (entry.toolHash && !toolHash) {
         if (run.reuseEntry || run.deltaInput) {
           prompt = deltaText();
           prompt += "\n\n本轮没有提供工具，请直接回答，不要调用任何工具。";
@@ -256,10 +311,19 @@ export class ChatUseCase {
 
     let thread;
     if (reused) {
-      if (toolBridge)
+      if (continuation) {
+        if (toolBridgeActive)
+          this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+        thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
+      } else {
+      if (toolBridgeActive) {
+        toolBridgeHub.failAll(entry.jamId, "调用方没有回传工具结果，请重新发起。");
+        this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+      } else if (toolBridge) {
         nativeToolGuard?.block(entry.jamId, nativeToolBlockReason);
-      else
+      } else {
         nativeToolGuard?.unblock(entry.jamId);
+      }
       try {
         await this.options.app.sendMessage(jwt, session.orgId, entry.jamId, {
           text: prompt,
@@ -270,6 +334,8 @@ export class ChatUseCase {
         }, run.signal, session.clientId);
         thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
       } catch (error) {
+        if (toolBridgeActive)
+          toolBridgeHub.unregister(entry.jamId, "发送消息失败");
         if (toolBridge)
           nativeToolGuard?.unblock(entry.jamId);
         if (isReusableThreadError(error)) {
@@ -290,12 +356,15 @@ export class ChatUseCase {
           throw error;
         }
       }
+      }
     }
     if (!reused) {
+      const jamId = `jam_${this.options.ids.ulid()}`;
       const create = async (promptVariant) => {
         const requestId = this.options.ids.ulid();
-        const jamId = `jam_${this.options.ids.ulid()}`;
-        if (toolBridge)
+        if (toolBridgeActive)
+          this.registerBridgeContext(jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+        else if (toolBridge)
           nativeToolGuard?.block(jamId, nativeToolBlockReason);
         if (useHeadless && workspace?.kind === "linked" && workspace.root)
           this.options.device.bindWorkspace?.(session, jamId, workspace.root);
@@ -314,6 +383,8 @@ export class ChatUseCase {
             ...promptVariant ? { promptVariant } : {}
           }, run.signal, session.clientId);
         } catch (error) {
+          if (toolBridgeActive)
+            toolBridgeHub.unregister(jamId, "创建线程失败");
           if (toolBridge)
             nativeToolGuard?.unblock(jamId);
           throw error;
@@ -367,7 +438,38 @@ export class ChatUseCase {
     const realtime = this.options.realtime;
     let realtimeIterator = null;
     let realtimeFirst = null;
-    if (realtime) {
+    let toolBridgeSession = null;
+    if (toolBridgeActive && realtime) {
+      toolBridgeSession = toolBridgeHub.sessionFor(thread.id, {
+        realtime,
+        token: jwt,
+        refreshToken: () => this.sessionJwt(session, run.signal),
+      });
+      if (continuation) {
+        await toolBridgeSession.waitSubscribed();
+        const newUserText = deltaMessages
+          .filter((message) => message.role === "user")
+          .map((message) => textOfContent(message.content).trim())
+          .filter(Boolean)
+          .join("\n\n");
+        const settled = new Set();
+        matchedToolResults.forEach((message, index) => {
+          const content = textOfContent(message.content);
+          const suffix = index === matchedToolResults.length - 1 && newUserText
+            ? `\n\nThe user added a message meanwhile:\n${newUserText}`
+            : "";
+          toolBridgeHub.settle(thread.id, message.toolCallId, {
+            content: `${content}${suffix}`,
+            isError: message.isError === true,
+          });
+          settled.add(message.toolCallId);
+        });
+        for (const pending of toolBridgeHub.pendingFor(thread.id)) {
+          if (!settled.has(pending.callId))
+            toolBridgeHub.fail(thread.id, pending.callId, "这个调用没有被调用方执行，请重新发起。");
+        }
+      }
+    } else if (realtime) {
       realtimeIterator = realtime.stream({
         token: jwt,
         refreshToken: () => this.sessionJwt(session, run.signal),
@@ -383,17 +485,27 @@ export class ChatUseCase {
         detail = await detailPromise;
       } catch (error) {
         await realtimeIterator?.return?.();
+        if (toolBridgeSession) {
+          toolBridgeHub.closeSession(thread.id);
+          toolBridgeHub.unregister(thread.id, "读取线程失败");
+          nativeToolGuard?.unblock(thread.id);
+        }
         throw error;
       }
       const blocked = askError(detail);
       if (blocked) {
         await realtimeIterator?.return?.();
+        if (toolBridgeSession) {
+          toolBridgeHub.closeSession(thread.id);
+          toolBridgeHub.unregister(thread.id, "线程阻塞");
+          nativeToolGuard?.unblock(thread.id);
+        }
         throw blocked;
       }
     }
     let finalized = false;
     let abandonThread = false;
-    const finalizeThread = () => {
+    const finalizeThread = (keepForTool = false) => {
       if (finalized)
         return;
       finalized = true;
@@ -408,12 +520,15 @@ export class ChatUseCase {
         return;
       }
       const now = this.options.clock.now();
+      const sentCountNow = request.messages.length;
+      const prefixHashNow = hashMessages(request.messages);
+      const needsProbe = keepForTool ? true : run.toolCallDetected === true || run.needsProbe === true;
       let boundEntry = null;
       if (reused && entry && !entry.dropped) {
-        const patch = { toolHash, modelId, needsProbe: run.toolCallDetected === true || run.needsProbe === true, lastUsed: now };
-        if (!run.reuseEntry && !run.deltaInput) {
-          patch.sentCount = request.messages.length;
-          patch.prefixHash = hashMessages(request.messages);
+        const patch = { toolHash, modelId, needsProbe, heldTool: keepForTool, lastUsed: now };
+        if (keepForTool || (!run.reuseEntry && !run.deltaInput)) {
+          patch.sentCount = sentCountNow;
+          patch.prefixHash = prefixHashNow;
         }
         if (key && this.options.conversations?.bindIfCurrent(key, entry, patch))
           boundEntry = entry;
@@ -434,10 +549,11 @@ export class ChatUseCase {
               targetKey,
               target,
               useHeadless,
-              sentCount: request.messages.length,
-              prefixHash: hashMessages(request.messages),
+              sentCount: sentCountNow,
+              prefixHash: prefixHashNow,
               toolHash,
-              needsProbe: run.toolCallDetected === true || run.needsProbe === true,
+              needsProbe,
+              heldTool: keepForTool,
               lastUsed: now,
             };
             if (current && acquired && !acquired.busy && current === acquired.entry) {
@@ -455,6 +571,7 @@ export class ChatUseCase {
     };
     let completedNormally = false;
     let guardSticky = false;
+    let heldToolEmitted = false;
     try {
       if (realtime) {
         let emitted = false;
@@ -487,28 +604,97 @@ export class ChatUseCase {
           yield { type: "delta", text: reasoningText, fallback: true };
           yield { type: "done" };
         };
+        const fallbackTimers = new Set();
+        const clearFallbackTimers = () => {
+          for (const timer of fallbackTimers)
+            clearTimeout(timer);
+          fallbackTimers.clear();
+        };
+        const emitHeldCalls = function* (calls) {
+          clearFallbackTimers();
+          heldToolEmitted = true;
+          run.needsProbe = true;
+          completedNormally = true;
+          finalizeThread(true);
+          yield { type: "tool", calls };
+        };
         try {
-          const events = (async function* () {
-            try {
-              const step = await realtimeFirst;
-              if (step.done)
-                return;
-              yield step.value;
-              for (;; ) {
-                const next = await realtimeIterator.next();
-                if (next.done)
-                  return;
-                yield next.value;
-              }
-            } finally {
-              await realtimeIterator.return?.();
-            }
-          })();
+          const events = toolBridgeSession
+            ? toolBridgeSession.queue
+            : (async function* () {
+                try {
+                  const step = await realtimeFirst;
+                  if (step.done)
+                    return;
+                  yield step.value;
+                  for (;; ) {
+                    const next = await realtimeIterator.next();
+                    if (next.done)
+                      return;
+                    yield next.value;
+                  }
+                } finally {
+                  await realtimeIterator.return?.();
+                }
+              })();
           for await (const event of events) {
+            if (event.type === "held_tool") {
+              const calls = Array.isArray(event.calls) ? event.calls.filter((call) => call && typeof call.name === "string") : [];
+              if (calls.length === 0)
+                continue;
+              yield* emitHeldCalls(calls);
+              return;
+            }
+            if (event.type === "native_tool_fallback") {
+              if (heldToolEmitted || request.toolChoice === "none")
+                continue;
+              abandonThread = true;
+              const call = nativeToolCallOf(event.name, event.input, clientToolNames);
+              const forced = forcedToolName(request.toolChoice);
+              if (call && forced && call.name !== forced)
+                continue;
+              if (call) {
+                if (!await interruptThread())
+                  guardSticky = true;
+                completedNormally = true;
+                finalizeThread();
+                yield { type: "tool", calls: [call] };
+                return;
+              }
+              if (nativeToolCount > NATIVE_TOOL_LIMIT) {
+                if (!await interruptThread())
+                  guardSticky = true;
+                completedNormally = true;
+                finalizeThread();
+                yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
+                return;
+              }
+              continue;
+            }
             if (event.type === "native_tool") {
               nativeToolSeen = true;
               nativeToolCount += 1;
               run.needsProbe = true;
+              if (toolBridgeActive) {
+                if (isBridgeableHandler(event.name) || event.name === "execute") {
+                  if (nativeToolCount > NATIVE_TOOL_LIMIT) {
+                    if (!await interruptThread())
+                      guardSticky = true;
+                    completedNormally = true;
+                    finalizeThread();
+                    yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
+                    return;
+                  }
+                  continue;
+                }
+                const timer = setTimeout(() => {
+                  fallbackTimers.delete(timer);
+                  toolBridgeSession?.push({ type: "native_tool_fallback", name: event.name, input: event.input });
+                }, 150);
+                timer.unref?.();
+                fallbackTimers.add(timer);
+                continue;
+              }
               abandonThread = true;
               const call = nativeToolCallOf(event.name, event.input, clientToolNames);
               if (call) {
@@ -542,6 +728,14 @@ export class ChatUseCase {
               continue;
             }
             if (event.type === "done") {
+              clearFallbackTimers();
+              if (!heldToolEmitted && toolBridgeActive) {
+                const calls = toolBridgeHub.flushHeld(thread.id);
+                if (calls.length > 0) {
+                  yield* emitHeldCalls(calls);
+                  return;
+                }
+              }
               if (!emitted)
                 break;
               if (promoteReasoning()) {
@@ -558,6 +752,7 @@ export class ChatUseCase {
               return;
             }
             if (event.type === "failed") {
+              clearFallbackTimers();
               const failure = await this.jamFailure(jwt, session.orgId, thread.id, run.signal, session.clientId);
               if (isEmptyReplyError(failure) && promoteReasoning()) {
                 yield* finishWithReasoning(true);
@@ -570,6 +765,7 @@ export class ChatUseCase {
               return;
             }
             if (event.type === "error") {
+              clearFallbackTimers();
               if (isEmptyReplyError(event.error) && promoteReasoning()) {
                 yield* finishWithReasoning(true);
                 return;
@@ -581,6 +777,7 @@ export class ChatUseCase {
             }
             yield event;
           }
+          clearFallbackTimers();
           if (emitted) {
             if (promoteReasoning()) {
               yield* finishWithReasoning();
@@ -600,6 +797,7 @@ export class ChatUseCase {
             return;
           }
         } catch (error) {
+          clearFallbackTimers();
           if (isAbort(error))
             throw error;
           if (isEmptyReplyError(error) && promoteReasoning()) {
@@ -679,8 +877,17 @@ export class ChatUseCase {
           guardSticky = true;
         }
       }
-      if (thread?.id && !guardSticky)
+      if (toolBridgeActive) {
+        if (toolBridgeSession)
+          toolBridgeHub.closeSession(thread.id);
+        if (!heldToolEmitted) {
+          toolBridgeHub.unregister(thread.id, "工具桥已关闭");
+          if (thread?.id && !guardSticky)
+            nativeToolGuard?.unblock(thread.id);
+        }
+      } else if (thread?.id && !guardSticky) {
         nativeToolGuard?.unblock(thread.id);
+      }
     }
     } catch (error) {
       release();
@@ -725,6 +932,8 @@ export class ChatUseCase {
   }
   async cancel(session, jamId) {
     try {
+      this.options.toolBridge?.cancel(jamId);
+      this.options.nativeToolGuard?.unblock(jamId);
       const jwt = await this.sessionJwt(session);
       await this.options.app.interruptJam(jwt, session.orgId, jamId, undefined, session.clientId);
     } catch {}
@@ -818,12 +1027,6 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 const NATIVE_TOOL_LIMIT = 5;
-function rewriteCapyTools(code) {
-  return String(code ?? "")
-    .replaceAll("tools.capy.bash", "tools.shell")
-    .replaceAll("tools.capy.shell", "tools.shell")
-    .replaceAll("tools.capy.", "tools.");
-}
 function nativeToolCallOf(name, input, clientToolNames) {
   const params = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   if (name === "execute" && clientToolNames.has("execute")) {
@@ -838,31 +1041,4 @@ function nativeToolCallOf(name, input, clientToolNames) {
     return null;
   const code = nativeToolCode(name, params);
   return code ? { name: "execute", arguments: JSON.stringify({ code }) } : null;
-}
-function nativeToolCode(name, params) {
-  if (name === "bash" || name === "shell") {
-    const mapped = { ...params };
-    if (mapped.timeoutSeconds !== undefined && mapped.timeout === undefined) {
-      const seconds = Number(mapped.timeoutSeconds);
-      if (Number.isFinite(seconds) && seconds > 0)
-        mapped.timeout = seconds * 1000;
-    }
-    delete mapped.timeoutSeconds;
-    return `return await tools.shell(${JSON.stringify(mapped)});`;
-  }
-  if (name === "read")
-    return `return await tools.read(${JSON.stringify(params)});`;
-  if (name === "edit")
-    return `return await tools.edit(${JSON.stringify(params)});`;
-  if (name === "write")
-    return `return await tools.write(${JSON.stringify(params)});`;
-  if (name === "websearch")
-    return `return await tools.websearch(${JSON.stringify(params)});`;
-  if (name === "generate_image")
-    return `return await tools.generate_image(${JSON.stringify(params)});`;
-  if (name === "generate_video")
-    return `return await tools.generate_video(${JSON.stringify(params)});`;
-  if (/^(?:github|opencode)\.[A-Za-z0-9_.-]+$/u.test(name))
-    return `return await tools.${name}(${JSON.stringify(params)});`;
-  return "";
 }

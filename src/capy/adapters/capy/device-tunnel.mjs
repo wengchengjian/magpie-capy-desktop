@@ -820,6 +820,7 @@ export class HeadlessDevice {
   audit;
   hardware;
   nativeToolGuard;
+  toolBridge;
   ws = null;
   ready = false;
   connectPromise = null;
@@ -847,6 +848,7 @@ export class HeadlessDevice {
     this.audit = options.audit;
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
     this.nativeToolGuard = options.nativeToolGuard;
+    this.toolBridge = options.toolBridge;
   }
   get info() {
     return {
@@ -1142,14 +1144,57 @@ export class HeadlessDevice {
       payload = body.length > 0 ? JSON.parse(body.toString("utf8")) : null;
     } catch {}
     const record = payload && typeof payload === "object" ? payload : {};
+    const path = String(stream.path ?? "");
+    const method = String(stream.method ?? "POST").toUpperCase();
     let result;
-    if (stream.path.startsWith("/v1/git/capture")) {
+    if (path.startsWith("/v1/git/capture")) {
       result = ok({ repos: [] });
-    } else if (stream.path.startsWith("/v1/invocations")) {
+    } else if (path.startsWith("/v1/invocations")) {
+      const rest = path.slice("/v1/invocations".length);
+      const queryAt = rest.indexOf("?");
+      const cleanRest = queryAt >= 0 ? rest.slice(0, queryAt) : rest;
+      const segments = cleanRest.split("/").filter(Boolean);
+      let invocationIdFromPath = "";
+      try {
+        invocationIdFromPath = segments[0] ? decodeURIComponent(segments[0]) : "";
+      } catch {}
+      const action = segments[1] ?? "";
+      if (method === "GET" && invocationIdFromPath) {
+        const held = this.toolBridge?.waitForInvocation(invocationIdFromPath, (envelope) => this.respond(stream.streamId, 200, envelope));
+        if (held?.held)
+          return;
+        this.respond(stream.streamId, 404, { error: "invocation not found" });
+        return;
+      }
+      if (method === "POST" && invocationIdFromPath && action === "cancel") {
+        const pending = this.toolBridge?.findByInvocationId(invocationIdFromPath);
+        if (pending) {
+          this.toolBridge.fail(pending.jamId, pending.callId, "调用已取消");
+          this.respond(stream.streamId, 200, { status: "cancelled" });
+        } else {
+          this.respond(stream.streamId, 404, { error: "invocation not found" });
+        }
+        return;
+      }
       const handler = String(record.handler ?? "");
       const params = record.params && typeof record.params === "object" ? record.params : {};
       const root = resolveMachineRoot(stream.headers, this.defaultRoot, this.roots);
       const jamId = jamIdOf(stream.headers);
+      if (this.toolBridge && jamId) {
+        const outcome = this.toolBridge.hold(jamId, {
+          streamId: stream.streamId,
+          invocationId: typeof record.invocationId === "string" ? record.invocationId : "",
+          handler,
+          params,
+          respond: (envelope) => this.respond(stream.streamId, 200, envelope)
+        });
+        if (outcome?.held)
+          return;
+        if (outcome?.refusal) {
+          this.respond(stream.streamId, 200, ok(outcome.refusal));
+          return;
+        }
+      }
       result = await machineResult(handler, params, {
         base: this.worktreeBase,
         root,
@@ -1161,12 +1206,11 @@ export class HeadlessDevice {
       });
       if (handler === "worktree_ensure" && result.status === "succeeded") {
         const created = result.result?.root;
-        const jamId = jamIdOf(stream.headers);
         if (jamId && typeof created === "string" && created)
           this.roots.set(jamId, created);
       }
     } else {
-      result = fail("MachineServer.Unavailable", `未实现的路径 ${stream.path}`);
+      result = fail("MachineServer.Unavailable", `未实现的路径 ${path}`);
     }
     this.respond(stream.streamId, 200, result);
   }
@@ -1212,6 +1256,7 @@ export class HeadlessDeviceRuntime {
   WebSocketImpl;
   hardware;
   nativeToolGuard;
+  toolBridge;
   devices = new Map;
   pendingDevices = new Set;
   inflight = new Map;
@@ -1226,6 +1271,7 @@ export class HeadlessDeviceRuntime {
     this.WebSocketImpl = options.WebSocketImpl;
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
     this.nativeToolGuard = options.nativeToolGuard;
+    this.toolBridge = options.toolBridge;
     this.workspace = normalizeWorkspace(options.workspace);
     this.deviceName = options.deviceName?.trim() || defaultDeviceName();
     this.capability = machineCapabilityOf(options.env ?? process.env, (message) => {
@@ -1490,6 +1536,7 @@ export class HeadlessDeviceRuntime {
         ...this.WebSocketImpl ? { WebSocketImpl: this.WebSocketImpl } : {},
         ...this.hardware ? { hardware: this.hardware } : {},
         ...this.nativeToolGuard ? { nativeToolGuard: this.nativeToolGuard } : {},
+        ...this.toolBridge ? { toolBridge: this.toolBridge } : {},
         ...this.logger ? { audit: (entry) => this.logger?.event("machine_audit", { ...entry }) } : {}
       });
       this.pendingDevices.add(device);
