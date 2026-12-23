@@ -319,6 +319,7 @@ export class ChatUseCase {
     let completedNormally = false;
     let guardSticky = false;
     let heldToolEmitted = false;
+    let interrupted = false;
     const finalizeThread = (keepForTool = false, keepForError = false) => {
       if (finalized)
         return;
@@ -635,6 +636,7 @@ export class ChatUseCase {
               ? AbortSignal.timeout(5000)
               : undefined;
             await this.options.app.interruptJam(jwt, session.orgId, thread.id, interruptSignal, session.clientId);
+            interrupted = true;
             return true;
           } catch {
             return false;
@@ -712,10 +714,9 @@ export class ChatUseCase {
                 return;
               }
               if (nativeToolCount > NATIVE_TOOL_LIMIT) {
+                abandonThread = false;
                 if (!await interruptThread())
                   guardSticky = true;
-                completedNormally = true;
-                finalizeThread();
                 yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
                 return;
               }
@@ -730,8 +731,6 @@ export class ChatUseCase {
                   if (nativeToolCount > NATIVE_TOOL_LIMIT) {
                     if (!await interruptThread())
                       guardSticky = true;
-                    completedNormally = true;
-                    finalizeThread();
                     yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
                     return;
                   }
@@ -756,10 +755,9 @@ export class ChatUseCase {
                 return;
               }
               if (nativeToolCount > NATIVE_TOOL_LIMIT) {
+                abandonThread = false;
                 if (!await interruptThread())
                   guardSticky = true;
-                completedNormally = true;
-                finalizeThread();
                 yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
                 return;
               }
@@ -928,7 +926,7 @@ export class ChatUseCase {
           entry.dropped = true;
       }
       release();
-      if (!completedNormally && activeJamId) {
+      if (!completedNormally && activeJamId && !interrupted) {
         try {
           const interruptSignal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(5000) : undefined;
           await this.options.app.interruptJam(jwt, session.orgId, activeJamId, interruptSignal, session.clientId);

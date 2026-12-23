@@ -1016,3 +1016,49 @@ test("ChatUseCase：复用线程时模型 404 不当作线程丢失，保留映�
   assert.equal(kept.jamId, "jam_1");
   assert.equal(kept.needsProbe, true);
 });
+
+test("ChatUseCase：原生工具连续调用超限后保留映射，重试复用同一线程", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  let attempts = 0;
+  const realtime = {
+    async* stream() {
+      attempts += 1;
+      if (attempts === 1) {
+        for (let i = 0; i < 6; i += 1)
+          yield { type: "native_tool", name: "execute", input: {} };
+        yield { type: "done" };
+        return;
+      }
+      yield { type: "delta", text: "ok" };
+      yield { type: "done" };
+    },
+  };
+  const { chat } = makeChat({ app, realtime, conversations });
+  const tools = [{ type: "function", function: { name: "execute", parameters: { type: "object" } } }];
+  const messages = [{ role: "user", content: "hi" }];
+  const first = await collect(chat.stream(session, { model: "m", messages, tools }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(first[0].type, "error");
+  assert.match(first[0].error.message, /连续调用 Capy 内置工具/u);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.interrupt.length, 1);
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s1" },
+    messages: [],
+  });
+  const kept = conversations.get(key);
+  assert.ok(kept);
+  assert.equal(kept.jamId, "jam_1");
+  assert.equal(kept.needsProbe, true);
+
+  app.getJam = async () => ({ id: "jam_1", status: "idle", runStatus: "failed" });
+  const retry = await collect(chat.stream(session, { model: "m", messages, tools }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.deepEqual(retry, [{ type: "delta", text: "ok" }, { type: "done" }]);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+});

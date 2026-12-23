@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.16` |
+| 当前版本 | `0.3.17` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -17,19 +17,19 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.3.16
+版本        0.3.17
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 50 个协议实现） |
-| `tests/` | 43 个 / 593 条（`node --test` 全过） |
+| `tests/` | 43 个 / 594 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.3.16）：
+已验证（0.3.17）：
 
-- `node --test`：593 通过 / 0 失败（43 个测试文件）；
+- `node --test`：594 通过 / 0 失败（43 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
 - `node scripts/check-error-codes.mjs .`：0 失败；
 - `node scripts/check-ua.mjs .`：0 失败 / 0 警告；
@@ -37,8 +37,8 @@
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
 - `npm pack --dry-run`：171 个文件，`docs/internals.md`、`src/capy/**`、`src/capy/application/tool-bridge.mjs` 与 `jam-session.mjs` 均在包内；
-- npm 发布：`magpie-capy-desktop@0.3.0` 已发布（dist.shasum `ce94d529ce26b3911e01b57547c2d8f779818add`；`latest` 已指向 `0.3.0`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；`0.2.10` 的 dist.shasum 为 `ecd9b94355fc80f570ed86ca82ef291310c73c2c`；`0.2.9` 的 dist.shasum 为 `cb6e61613dcb1ca702ab78f1b3d86efce60e45d2`；`0.2.8` 的 dist.shasum 为 `fe1b1340ffe8e78d65aac5e0bf561f4fa48226b4`；`0.2.7` 的 dist.shasum 为 `ecfb60467328bf0cb7b6a6182dd03d6f0e147af8`；
-- GitHub Release `v0.3.0` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.3.0（release workflow `51307507819` 成功）；`v0.2.10`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.10；`v0.2.9`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.9；`v0.2.8`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.8；`v0.2.7`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.7；
+- npm 发布：`magpie-capy-desktop@0.3.16` 已发布（dist.shasum `228d1c118429118d95d39e34e44b982acef9b25d`；`latest` 已指向 `0.3.16`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；`0.3.0` 的 dist.shasum 为 `ce94d529ce26b3911e01b57547c2d8f779818add`；`0.2.10` 的 dist.shasum 为 `ecd9b94355fc80f570ed86ca82ef291310c73c2c`；`0.2.9` 的 dist.shasum 为 `cb6e61613dcb1ca702ab78f1b3d86efce60e45d2`；`0.2.8` 的 dist.shasum 为 `fe1b1340ffe8e78d65aac5e0bf561f4fa48226b4`；`0.2.7` 的 dist.shasum 为 `ecfb60467328bf0cb7b6a6182dd03d6f0e147af8`；
+- GitHub Release `v0.3.16` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.3.16（release workflow `51316855827` 成功）；`v0.3.0`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.3.0（release workflow `51307507819` 成功）；`v0.2.10`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.10；`v0.2.9`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.9；`v0.2.8`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.8；`v0.2.7`：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.7；
 - `node scripts/check-maintenance.mjs`：8 通过 / 0 警告 / 0 失败；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
@@ -50,6 +50,7 @@
 - 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、中途带附件复用并发送 `files`、`previous_response_id` 复用、realtime 失败不回退公共 SSE 且保留映射、首次请求失败重试复用、并发占用 503、重复请求复用、`threadState` 忙/缺失/失败分类、模型 404 不当作线程丢失均通过单测；
 - 0.2.3 新增能力（附件复用、`waitForIdle` 失败/等待顺序修复、`previous_response_id` 占用/失效错误、realtime 不可用禁用复用、会话头/body 会话键扩展）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
 - 0.2.4：机器工具默认改为 `full`（默认启用 `bash` 等全部特性）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部禁用；离线单测通过。
+- 0.3.17：原生工具连续调用超限（>5 次）不再丢弃线程映射——只中止当前轮次并报错，保留映射并标记 `needsProbe`，重试复用同一 jam；显式 `interrupt` 成功后收尾不再重复中断；新增 1 条回归测试（共 594 条）。
 - 0.3.16：会话中途出错不再新建线程——实时流失败、`sendMessage` 失败、线程 `failed`、读取线程详情失败等错误保留线程映射并标记 `needsProbe`，重试复用同一 jam；首次请求失败绑定 `sentCount = messages.length - 1`；同一会话键被占用时 Chat Completions 返回 503 而不是新建线程；`threadState` 区分 `idle`/`failed`/`waiting`/`missing`/`busy`/`aborted`，`failed` 允许复用、`waiting`/`busy` 返回 503 且保留映射、`missing` 才丢弃；`previous_response_id`/`conversation` 线程 `failed` 改为复用同一线程重试；同一会话重复请求复用同一线程；模型 404 不再被当作线程丢失；外层错误路径清理工具桥与 `NativeToolGuard`；新增 10 条回归测试。
 - 版本号说明：本地存在模板仓库遗留的 `v0.3.1`–`v0.3.15` tag（指向模板提交，未推到 origin），为避免 tag 冲突，0.3.0 之后直接使用 0.3.16。
 - 0.3.0：hold/settle 工具桥——设备隧道挂起 `/v1/invocations`，把 `bash`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 映射成客户端 `tool_calls`；下一轮 `role: tool` 结果按 Capy 设备 handler schema 整形并回填，同一 jam 继续，不再 `interrupt` 重建线程；`tool_choice`/`parallel_tool_calls`/缺参/未声明工具拒绝；`execute` 内部设备调用映射到客户端 `execute` 代码；`x-capy-thread` 识别 jam id，`GET /v1/invocations/<id>` 长轮询与 `cancel` 接入；`call.id` 在 Chat Completions / Responses / `sniffToolPrefix` 保留；线程复用条目持久化 `heldTool` 并支持短会话键；新增 `tests/capy-tool-bridge.test.mjs` 11 条。
