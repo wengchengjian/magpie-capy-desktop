@@ -73,11 +73,12 @@ function tempDir() {
   return mkdtempSync(join(tmpdir(), "magpie-capy-test-"))
 }
 
-test("机器工具能力：默认 files，full 才允许 bash，off 全部禁用", () => {
-  assert.equal(machineCapabilityOf({}), "files")
+test("机器工具能力：默认 full，files 只允许文件类，off 全部禁用", () => {
+  assert.equal(machineCapabilityOf({}), "full")
   assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "full" }), "full")
+  assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "files" }), "files")
   assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "off" }), "off")
-  assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "weird" }), "files")
+  assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "weird" }), "full")
   assert.equal(shouldWarnFull("full"), true)
   assert.equal(shouldWarnFull("files"), false)
   assert.equal(refusalFor("read", "files"), null)

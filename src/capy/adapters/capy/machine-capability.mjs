@@ -1,4 +1,4 @@
-export const DEFAULT_MACHINE_CAPABILITY = "files";
+export const DEFAULT_MACHINE_CAPABILITY = "full";
 export const MACHINE_TOOLS_ENV = "MAGPIE_CAPY_MACHINE_TOOLS";
 const FILE_HANDLERS = [
   "worktree_ensure",

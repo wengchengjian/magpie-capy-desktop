@@ -11,7 +11,7 @@
 静态模型        62 条快照 + 2 条免费广告模型
 协议对齐        UA 0.13.1、完整五项 client features、32-hex client id、IANA 时区
 设备隧道        hello 使用 desktop 0.13.1 + desktop:true + installId
-安全            默认 files 机器工具、SSRF 防护、DPAPI、路径约束、日志脱敏
+安全            默认 full 机器工具（可用 files/off 限制）、SSRF 防护、DPAPI、路径约束、日志脱敏
 ```
 
 ---
@@ -28,7 +28,7 @@
 - **账号暂停识别与退避** —— 识别 Capy 的 `capy/AccountSuspended`（App 层 403）：明确提示登录仍有效但账号被暂停，不标成登录失效；设备隧道被拒时先探测 `/app/me`，确认暂停后不重新配对，并按账号退避 60 秒再试。
 - **OpenAI 兼容层** —— `/models`、`/chat/completions`、`/responses`、原生 SSE 归一化、工具调用前缀嗅探与严格 JSON 信封、图片/PDF 附件上传、请求体 2MB 上限。`/responses` 支持字符串/数组 `input`、`instructions`、`function` 工具与 `tool_choice`、`reasoning.effort`、`previous_response_id`、`conversation`/`metadata`/`prompt_cache_key` 会话键；非流式返回 `response` 对象，流式输出 `response.created`/`response.output_text.delta`/`response.reasoning_summary_text.delta`/`response.function_call_arguments.delta`/`response.completed` 等事件，工具调用映射为 `function_call` 输出项。工具桥把请求里的工具定义拼进提示词，并明确要求模型只使用这些工具、不调用 Capy 内置工具；模型返回 JSON 信封后由 opencode/magpie 执行，权限、MCP、子代理与技能管理仍走客户端。
 - **额度与目录** —— 余额、Token、无头设备三条额度窗口；登录后跟随 Capy 账号目录上下架；免费模型只按厂商声明。
-- **安全默认值** —— 机器工具默认 `files`，`MAGPIE_CAPY_MACHINE_TOOLS=full` 才启用 `bash`，`off` 全部禁用；附件 URL SSRF 防护；设备 token 在 Windows 用 DPAPI 加密；路径约束防符号链接与 Windows UNC/设备路径逃逸；日志与错误脱敏。
+- **机器工具与安全边界** —— 机器工具默认 `full`（启用 `bash` 等全部特性）；需要限制时设 `MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，或 `off` 全部禁用。附件 URL SSRF 防护；设备 token 在 Windows 用 DPAPI 加密；路径约束防符号链接与 Windows UNC/设备路径逃逸；日志与错误脱敏。
 - **无每日签到** —— Capy 没有签到活动，`checkin` 返回 `inactive`。
 
 ---
@@ -124,7 +124,7 @@ npm pack --dry-run
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |
 | `MAGPIE_CAPY_PROXY` | 代理 URL；`off` 禁用 |
 | `MAGPIE_CAPY_PROXY_FALLBACK` | `direct` 允许代理失败时直连兜底 |
-| `MAGPIE_CAPY_MACHINE_TOOLS` | `files`（默认）/ `full` / `off` |
+| `MAGPIE_CAPY_MACHINE_TOOLS` | `full`（默认，启用全部）/ `files`（仅文件类）/ `off`（全部禁用） |
 | `MAGPIE_CAPY_STATE_DIR` | 设备状态目录 |
 | `MAGPIE_CAPY_DEVICE_NAME` | 设备显示名 |
 | `MAGPIE_CAPY_WORKTREE_BASE` | 无头设备 worktree 根目录 |
@@ -143,7 +143,7 @@ npm pack --dry-run
 
 **为什么提示“Capy 账号已被暂停（capy/AccountSuspended）”？** 这是 Capy 服务端对账号的限制，不是登录失效：Clerk 登录和 JWT 换票仍可能有效，但 App 接口与设备隧道会返回 403。插件会停止重新配对并退避 60 秒；请到 capy.ai 查看提示或走申诉渠道，恢复后无需改配置。
 
-**为什么 `bash` 工具不可用？** 默认只启用文件类机器工具。需要时设置 `MAGPIE_CAPY_MACHINE_TOOLS=full` 并重启 magpie；这会允许远端下发任意 shell 命令，请自行评估风险。
+**为什么 `bash` 工具不可用？** 默认已启用 `full`（含 `bash`）；如果被禁用，检查是否设置了 `MAGPIE_CAPY_MACHINE_TOOLS=files` 或 `off`。`full` 会允许远端下发任意 shell 命令，请自行评估风险。
 
 **为什么模型列表和 Capy 网页不一样？** 未登录或目录拉取失败时使用 62 条静态快照 + 2 条免费广告模型；登录后跟随账号实际目录。
 

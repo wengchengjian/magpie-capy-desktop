@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.2.3` |
+| 当前版本 | `0.2.4` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -17,7 +17,7 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.2.3
+版本        0.2.4
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
@@ -27,7 +27,7 @@
 | `tests/` | 42 个 / 538 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.2.3）：
+已验证（0.2.4）：
 
 - `node --test`：538 通过 / 0 失败（42 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
@@ -49,6 +49,7 @@
 - Responses API：`/responses` 非流式/流式/工具调用/未知 `previous_response_id` 路由测试通过；`parseResponsesRequest` 与 `encodeResponses*` 单测通过；`previous_response_id`/`conversation` 带附件时继续复用线程并发送 `files`；线程忙返回 503、失效/失败返回 400，不静默新建线程；
 - 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、中途带附件复用并发送 `files`、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
 - 0.2.3 新增能力（附件复用、`waitForIdle` 失败/等待顺序修复、`previous_response_id` 占用/失效错误、realtime 不可用禁用复用、会话头/body 会话键扩展）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
+- 0.2.4：机器工具默认改为 `full`（默认启用 `bash` 等全部特性）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部禁用；离线单测通过。
 - 思考流：用真实账号只读连接 realtime 验证运行中的线程会持续发送 `reasoning-delta`，插件已转成 `reasoning_content`；`message_user` 的 `tool-input-delta` 与 `tool-call` 去重补齐最终文本。
 
 ## 三、下一步
@@ -60,6 +61,6 @@
 
 - 不要打印或提交任何真实凭据：`%APPDATA%\Capy` 下的 `session-credential.json`、`Local State`、`device-credentials.json`、Cookie、JWT、`capy_`/`capyd_` token、代理 URL 凭据。
 - 不要用用户本机已登录的 Capy 账号做真实对话、建线程、创建 API key 或设备配对，除非用户明确同意。
-- 机器工具默认 `files`；`bash` 仅在 `MAGPIE_CAPY_MACHINE_TOOLS=full` 时启用。
+- 机器工具默认 `full`；可用 `MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部禁用。
 - 错误码输出必须落在 `ERROR-CODES.md` 词表内；内部语义名不得直接作为 OpenAI `code` 输出。
 - 出站请求必须显式带桌面端 UA；远程 URL 与 UA 常量集中在 `src/capy/adapters/capy/`。
