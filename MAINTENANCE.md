@@ -37,7 +37,9 @@
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
 - `npm pack --dry-run`：167 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- npm 发布：待 0.2.2 发布后补；
+- npm 发布：`magpie-capy-desktop@0.2.2` 已发布（dist.shasum `c68a886c5f9b2c8ccc3c7b6b8cf827bcc7f0dd8b`；`latest` 已指向 `0.2.2`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
+- GitHub Release `v0.2.2` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.2；
+- `node scripts/check-maintenance.mjs`：8 通过 / 0 警告 / 0 失败；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
 - 工作区：`createJam` 支持项目端点与 `device.workspace`（`linked`/`worktree`），无头设备配置 `linked` 工作区时上报并在该目录执行机器工具；
@@ -46,6 +48,7 @@
 - 工具桥：提示词明确要求模型只使用请求里的工具、不调用 Capy 内置工具；Capy 内置工具由服务端定义，插件无法从 API 禁用，可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性；
 - Responses API：`/responses` 非流式/流式/工具调用/未知 `previous_response_id` 路由测试通过；`parseResponsesRequest` 与 `encodeResponses*` 单测通过；`previous_response_id`/`conversation` 与附件同时出现时返回 400，避免静默丢失上下文；
 - 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、附件禁用复用、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
+- 0.2.2 新增能力（持久化线程/响应映射、客户端指纹、`runStatus` 空闲判断、`/message` 显式 null 载荷）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
 - 思考流：用真实账号只读连接 realtime 验证运行中的线程会持续发送 `reasoning-delta`，插件已转成 `reasoning_content`；`message_user` 的 `tool-input-delta` 与 `tool-call` 去重补齐最终文本。
 
 ## 三、下一步
