@@ -161,19 +161,37 @@ export class ChatUseCase {
       if (reuseEntry) {
         let alive = true;
         const pendingToolResults = matchedToolResultsOf(request.messages, reuseEntry.jamId);
-        if (pendingToolResults.length === 0 && (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS))
-          alive = await this.waitForIdle(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
+        if (pendingToolResults.length === 0 && (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS)) {
+          const state = await this.threadState(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
+          if (state === "idle" || state === "failed") {
+            alive = true;
+          } else if (state === "missing") {
+            alive = false;
+            reuseFailure = new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
+          } else if (state === "aborted") {
+            release();
+            release = () => {};
+            acquired = null;
+            throw new DOMException("Aborted", "AbortError");
+          } else {
+            alive = false;
+            reuseFailure = new CapyError("upstream_unavailable", state === "waiting" ? "会话正在等待人工处理，请稍后重试" : "会话正在处理中，请稍后重试");
+          }
+        }
         if (alive) {
           entry = reuseEntry;
           reused = true;
           deltaMessages = request.messages;
           sentCount = 0;
         } else {
-          reuseFailure = new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
-          if (key)
-            this.options.conversations?.dropIfCurrent(key, reuseEntry);
-          else
-            reuseEntry.dropped = true;
+          if (!reuseFailure)
+            reuseFailure = new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
+          if (reuseFailure.kind === "invalid_request") {
+            if (key)
+              this.options.conversations?.dropIfCurrent(key, reuseEntry);
+            else
+              reuseEntry.dropped = true;
+          }
           release();
           release = () => {};
           acquired = null;
@@ -215,31 +233,61 @@ export class ChatUseCase {
           release = acquired.release;
           startGeneration = acquired.entry?.generation ?? 0;
           if (acquired.busy) {
-            if (deltaConversation) {
-              reuseFailure = new CapyError("upstream_unavailable", "会话正在处理中，请稍后重试");
-              release();
-              release = () => {};
-              acquired = null;
-            }
+            reuseFailure = new CapyError("upstream_unavailable", "会话正在处理中，请稍后重试");
+            release();
+            release = () => {};
+            acquired = null;
           } else if (acquired.entry?.jamId) {
             const candidate = acquired.entry;
+            const exactDuplicate = !run.deltaInput
+              && request.messages.length > 0
+              && request.messages.length === candidate.sentCount
+              && hashMessages(request.messages) === candidate.prefixHash;
             const valid = candidate.accountKey === account
               && candidate.orgId === session.orgId
               && candidate.modelId === modelId
               && candidate.targetKey === targetKey
-              && (run.deltaInput || request.messages.length > candidate.sentCount
-                && hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash);
+              && (run.deltaInput || exactDuplicate || (request.messages.length > candidate.sentCount
+                && hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash));
             if (valid) {
               let alive = true;
               const pendingToolResults = matchedToolResultsOf(request.messages, candidate.jamId);
-              if (pendingToolResults.length === 0 && (candidate.needsProbe === true || this.options.clock.now() - candidate.lastUsed > STALE_PROBE_MS))
-                alive = await this.waitForIdle(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
+              if (pendingToolResults.length === 0 && (candidate.needsProbe === true || this.options.clock.now() - candidate.lastUsed > STALE_PROBE_MS)) {
+                const state = await this.threadState(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
+                if (state === "idle" || state === "failed") {
+                  alive = true;
+                } else if (state === "missing") {
+                  alive = false;
+                } else if (state === "aborted") {
+                  release();
+                  release = () => {};
+                  acquired = null;
+                  throw new DOMException("Aborted", "AbortError");
+                } else {
+                  alive = false;
+                  reuseFailure = new CapyError("upstream_unavailable", state === "waiting" ? "会话正在等待人工处理，请稍后重试" : "会话正在处理中，请稍后重试");
+                }
+              }
               if (alive) {
                 entry = candidate;
                 reused = true;
-                deltaMessages = run.deltaInput ? request.messages : request.messages.slice(candidate.sentCount);
-                sentCount = run.deltaInput ? 0 : candidate.sentCount;
-                prefixHash = run.deltaInput ? "" : candidate.prefixHash;
+                if (run.deltaInput) {
+                  deltaMessages = request.messages;
+                  sentCount = 0;
+                  prefixHash = "";
+                } else if (exactDuplicate) {
+                  deltaMessages = request.messages.slice(-1);
+                  sentCount = candidate.sentCount;
+                  prefixHash = candidate.prefixHash;
+                } else {
+                  deltaMessages = request.messages.slice(candidate.sentCount);
+                  sentCount = candidate.sentCount;
+                  prefixHash = candidate.prefixHash;
+                }
+              } else if (reuseFailure) {
+                release();
+                release = () => {};
+                acquired = null;
               } else {
                 this.options.conversations.drop(key);
                 if (deltaConversation) {
@@ -265,6 +313,78 @@ export class ChatUseCase {
         throw reuseFailure;
     }
 
+    let thread;
+    let finalized = false;
+    let abandonThread = false;
+    let completedNormally = false;
+    let guardSticky = false;
+    let heldToolEmitted = false;
+    const finalizeThread = (keepForTool = false, keepForError = false) => {
+      if (finalized)
+        return;
+      finalized = true;
+      if (abandonThread) {
+        if (reused && entry && !entry.dropped) {
+          if (key)
+            this.options.conversations?.dropIfCurrent(key, entry);
+          else
+            entry.dropped = true;
+        }
+        release();
+        return;
+      }
+      const now = this.options.clock.now();
+      const sentCountNow = request.messages.length;
+      const prefixHashNow = hashMessages(request.messages);
+      const errorSentCount = Math.max(0, request.messages.length - 1);
+      const errorPrefixHash = hashMessages(request.messages.slice(0, errorSentCount));
+      const needsProbe = keepForTool || keepForError ? true : run.toolCallDetected === true || run.needsProbe === true;
+      let boundEntry = null;
+      if (reused && entry && !entry.dropped) {
+        const patch = { toolHash, modelId, needsProbe, heldTool: keepForTool, lastUsed: now };
+        if (keepForTool || (!keepForError && !run.reuseEntry && !run.deltaInput)) {
+          patch.sentCount = sentCountNow;
+          patch.prefixHash = prefixHashNow;
+        }
+        if (key && this.options.conversations?.bindIfCurrent(key, entry, patch))
+          boundEntry = entry;
+        else if (!key) {
+          Object.assign(entry, patch);
+          boundEntry = entry;
+        }
+      } else if (!reused && reuseAllowed) {
+        const bindKey = key || (!keepForError && run.responseId ? `resp:${run.responseId}` : "");
+        if (bindKey && this.options.conversations) {
+          const current = this.options.conversations.get(bindKey);
+          if (!current || current.generation <= startGeneration) {
+            const patch = {
+              jamId: thread.id,
+              accountKey: account,
+              orgId: session.orgId,
+              modelId,
+              targetKey,
+              target,
+              useHeadless,
+              sentCount: keepForError ? errorSentCount : sentCountNow,
+              prefixHash: keepForError ? errorPrefixHash : prefixHashNow,
+              toolHash,
+              needsProbe,
+              heldTool: keepForTool,
+              lastUsed: now,
+            };
+            if (current && acquired && !acquired.busy && current === acquired.entry) {
+              if (this.options.conversations.bindIfCurrent(bindKey, current, patch))
+                boundEntry = current;
+            } else {
+              boundEntry = this.options.conversations.bind(bindKey, patch);
+            }
+          }
+        }
+      }
+      if (!keepForError && run.responseId && this.options.conversations && boundEntry && !boundEntry.dropped)
+        this.options.conversations.bindResponse(run.responseId, boundEntry);
+      release();
+    };
     try {
     let prompt = "";
     const deltaText = () => {
@@ -309,7 +429,6 @@ export class ChatUseCase {
     if (prompt.length > PROMPT_CHAR_LIMIT)
       throw new CapyError("invalid_request", `提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
 
-    let thread;
     if (reused) {
       if (continuation) {
         if (toolBridgeActive)
@@ -503,75 +622,6 @@ export class ChatUseCase {
         throw blocked;
       }
     }
-    let finalized = false;
-    let abandonThread = false;
-    const finalizeThread = (keepForTool = false) => {
-      if (finalized)
-        return;
-      finalized = true;
-      if (abandonThread) {
-        if (reused && entry && !entry.dropped) {
-          if (key)
-            this.options.conversations?.dropIfCurrent(key, entry);
-          else
-            entry.dropped = true;
-        }
-        release();
-        return;
-      }
-      const now = this.options.clock.now();
-      const sentCountNow = request.messages.length;
-      const prefixHashNow = hashMessages(request.messages);
-      const needsProbe = keepForTool ? true : run.toolCallDetected === true || run.needsProbe === true;
-      let boundEntry = null;
-      if (reused && entry && !entry.dropped) {
-        const patch = { toolHash, modelId, needsProbe, heldTool: keepForTool, lastUsed: now };
-        if (keepForTool || (!run.reuseEntry && !run.deltaInput)) {
-          patch.sentCount = sentCountNow;
-          patch.prefixHash = prefixHashNow;
-        }
-        if (key && this.options.conversations?.bindIfCurrent(key, entry, patch))
-          boundEntry = entry;
-        else if (!key) {
-          Object.assign(entry, patch);
-          boundEntry = entry;
-        }
-      } else if (!reused && reuseAllowed) {
-        const bindKey = key || (run.responseId ? `resp:${run.responseId}` : "");
-        if (bindKey && this.options.conversations) {
-          const current = this.options.conversations.get(bindKey);
-          if (!current || current.generation <= startGeneration) {
-            const patch = {
-              jamId: thread.id,
-              accountKey: account,
-              orgId: session.orgId,
-              modelId,
-              targetKey,
-              target,
-              useHeadless,
-              sentCount: sentCountNow,
-              prefixHash: prefixHashNow,
-              toolHash,
-              needsProbe,
-              heldTool: keepForTool,
-              lastUsed: now,
-            };
-            if (current && acquired && !acquired.busy && current === acquired.entry) {
-              if (this.options.conversations.bindIfCurrent(bindKey, current, patch))
-                boundEntry = current;
-            } else {
-              boundEntry = this.options.conversations.bind(bindKey, patch);
-            }
-          }
-        }
-      }
-      if (run.responseId && this.options.conversations && boundEntry && !boundEntry.dropped)
-        this.options.conversations.bindResponse(run.responseId, boundEntry);
-      release();
-    };
-    let completedNormally = false;
-    let guardSticky = false;
-    let heldToolEmitted = false;
     try {
       if (realtime) {
         let emitted = false;
@@ -860,8 +910,17 @@ export class ChatUseCase {
         error: new CapyError("upstream_unavailable", errorMessage(error), { cause: error })
       };
     } finally {
+      const activeJamId = thread?.id || entry?.jamId || "";
       if (completedNormally || run.toolCallDetected) {
         finalizeThread();
+      } else if (abandonThread) {
+        finalizeThread();
+      } else if (reused && entry && !entry.dropped) {
+        run.needsProbe = true;
+        finalizeThread(false, true);
+      } else if (thread?.id && thread.primaryMachine?.kind === "device") {
+        run.needsProbe = true;
+        finalizeThread(false, true);
       } else if (reused) {
         if (key)
           this.options.conversations?.dropIfCurrent(key, entry);
@@ -869,30 +928,79 @@ export class ChatUseCase {
           entry.dropped = true;
       }
       release();
-      if (!completedNormally) {
+      if (!completedNormally && activeJamId) {
         try {
           const interruptSignal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(5000) : undefined;
-          await this.options.app.interruptJam(jwt, session.orgId, thread.id, interruptSignal, session.clientId);
+          await this.options.app.interruptJam(jwt, session.orgId, activeJamId, interruptSignal, session.clientId);
         } catch {
           guardSticky = true;
         }
       }
       if (toolBridgeActive) {
-        if (toolBridgeSession)
-          toolBridgeHub.closeSession(thread.id);
-        if (!heldToolEmitted) {
-          toolBridgeHub.unregister(thread.id, "工具桥已关闭");
-          if (thread?.id && !guardSticky)
-            nativeToolGuard?.unblock(thread.id);
+        if (toolBridgeSession && activeJamId)
+          toolBridgeHub.closeSession(activeJamId);
+        if (!heldToolEmitted && activeJamId) {
+          toolBridgeHub.unregister(activeJamId, "工具桥已关闭");
+          if (!guardSticky)
+            nativeToolGuard?.unblock(activeJamId);
         }
-      } else if (thread?.id && !guardSticky) {
-        nativeToolGuard?.unblock(thread.id);
+      } else if (activeJamId && !guardSticky) {
+        nativeToolGuard?.unblock(activeJamId);
       }
     }
     } catch (error) {
+      if (!completedNormally && !run.toolCallDetected && !abandonThread) {
+        if (reused && entry && !entry.dropped) {
+          run.needsProbe = true;
+          finalizeThread(false, true);
+        } else if (thread?.id && thread.primaryMachine?.kind === "device") {
+          run.needsProbe = true;
+          finalizeThread(false, true);
+        }
+      }
+      if (thread?.id && !heldToolEmitted) {
+        if (toolBridgeActive) {
+          toolBridgeHub?.closeSession?.(thread.id);
+          toolBridgeHub?.unregister?.(thread.id, "请求失败");
+        }
+        if (!guardSticky)
+          nativeToolGuard?.unblock(thread.id);
+      }
       release();
       throw error;
     }
+  }
+  async threadState(jwt, orgId, jamId, signal, clientId = "") {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      if (signal?.aborted)
+        return "aborted";
+      let detail = null;
+      try {
+        detail = await this.options.app.getJam(jwt, orgId, jamId, signal, clientId);
+      } catch (error) {
+        if (error instanceof CapyError && (error.status === 404 || error.status === 410 || error.detail === "missing" || /NotFound|missing/iu.test(String(error.detail ?? ""))))
+          return "missing";
+        if (attempt < 9) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          continue;
+        }
+        return "busy";
+      }
+      if (!detail)
+        return "missing";
+      const status = String(detail.status ?? "").toLowerCase();
+      const runStatus = String(detail.runStatus ?? "").toLowerCase();
+      if (status === "failed" || runStatus === "failed")
+        return "failed";
+      if (status === "waiting" || runStatus === "waiting")
+        return "waiting";
+      const idle = (value) => value === "idle" || value === "done";
+      if ((idle(status) || idle(runStatus)) && status !== "working" && status !== "running" && runStatus !== "running" && runStatus !== "working")
+        return "idle";
+      if (attempt < 9)
+        await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return "busy";
   }
   async waitForIdle(jwt, orgId, jamId, signal, clientId = "") {
     for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -904,7 +1012,7 @@ export class ChatUseCase {
       if (!detail || status === "failed" || status === "waiting" || runStatus === "failed" || runStatus === "waiting")
         return false;
       const idle = (value) => value === "idle" || value === "done";
-      if ((idle(status) || idle(runStatus)) && status !== "working" && runStatus !== "running" && runStatus !== "working")
+      if ((idle(status) || idle(runStatus)) && status !== "working" && status !== "running" && runStatus !== "running" && runStatus !== "working")
         return true;
       if (attempt < 9)
         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -982,10 +1090,14 @@ function targetKeyOf(target) {
 function isReusableThreadError(error) {
   if (!(error instanceof CapyError))
     return false;
+  if (error.kind === "model_not_found")
+    return false;
+  const detail = typeof error.detail === "string" ? error.detail : "";
+  if (/model/iu.test(detail) && /notfound|missing/iu.test(detail))
+    return false;
   if (error.status === 404 || error.status === 410)
     return true;
-  const detail = typeof error.detail === "string" ? error.detail : "";
-  return /NotFound|JamNotFound|ThreadNotFound|missing/iu.test(detail);
+  return /JamNotFound|ThreadNotFound|missing/iu.test(detail);
 }
 function askError(detail) {
   const ask = detail?.ask;

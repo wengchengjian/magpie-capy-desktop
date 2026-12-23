@@ -3,6 +3,20 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.16 — 2026-12-23
+
+> 版本号跳过 0.3.1–0.3.15：本地仓库带有模板遗留的同名 tag，避免 tag 冲突。
+
+**会话中途出错不再新建线程：保留映射、重试同一线程、并发忙返回 503**
+
+- 修复会话中途出现一次错误就新建 Capy 线程的问题：实时流失败、`sendMessage` 失败、线程 `failed`、读取线程详情失败等错误现在保留线程映射并标记 `needsProbe`，下一次重试复用同一 jam；首次请求中途失败也会绑定线程（`sentCount = messages.length - 1`），重试不再新建线程。
+- 修复并发重试瞬间产生大量重复会话的问题：同一会话键被占用时，Chat Completions 也返回 503 `upstream_unavailable`（可重试）而不是新建线程；线程探测为忙/等待人工处理时返回 503 且保留映射；同一会话的重复请求（消息完全一致）复用同一线程并重发最后一条消息。
+- 线程探测新增 `threadState`：区分 `idle`/`failed`/`waiting`/`missing`/`busy`/`aborted`；`failed` 允许复用同一线程重试，`missing`（404/410/missing）才丢弃映射（Chat Completions 新建线程，`previous_response_id`/`conversation` 返回 400）。
+- `previous_response_id`/`conversation` 线程 `failed` 时改为复用同一线程重试，不再直接返回 400；线程不存在时仍返回 400 并丢弃映射；失败请求不绑定新响应 id。
+- 修复 `sendMessage` 返回模型 404（`model_not_found`）被误判为线程丢失、丢弃映射并新建线程的问题。
+- 修复 `sendMessage` 失败时 `thread` 尚未赋值导致收尾访问 `thread.id` 的问题；外层错误路径也会清理工具桥上下文与 `NativeToolGuard`。
+- 新增回归测试覆盖：首次请求失败重试复用、复用线程失败重试复用、并发占用 503、重复请求复用、`threadState` 分类、忙/缺失探测、`previous_response_id`/`conversation` 失败复用与缺失 400、模型 404 保留映射。
+
 ## 0.3.0 — 2026-12-23
 
 **hold/settle 工具桥：同一 jam 续轮，不再 interrupt 重建线程**
