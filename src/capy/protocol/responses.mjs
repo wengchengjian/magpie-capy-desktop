@@ -1,4 +1,5 @@
 import { CapyError, toOpenAiError } from "../domain/errors.mjs";
+import { createStreamLifecycle } from "./stream-lifecycle.mjs";
 
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -302,10 +303,10 @@ function sse(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-export function encodeResponsesStream(events, meta, usage, onCancel) {
+export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
   const encoder = new TextEncoder;
   const iterator = events[Symbol.asyncIterator]();
-  let closed = false;
+  const lifecycle = createStreamLifecycle(iterator, onCancel, onFinish);
   let started = false;
   let seq = 0;
   let reasoningIndex = -1;
@@ -321,34 +322,32 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
 
   const stream = new ReadableStream({
     async pull(controller) {
-      if (closed)
+      if (lifecycle.closed)
         return;
-      const push = (event, data) => {
-        if (closed)
-          return;
-        controller.enqueue(encoder.encode(sse(event, { ...data, sequence_number: seq++ })));
-      };
+      const push = (event, data) => lifecycle.enqueue(controller, encoder.encode(sse(event, { ...data, sequence_number: seq++ })));
       const sendCreated = () => {
         if (started)
-          return;
+          return true;
         started = true;
-        push("response.created", {
+        return push("response.created", {
           type: "response.created",
           response: responseBody(meta, "in_progress", []),
         });
       };
       const startReasoning = () => {
         if (reasoningIndex >= 0)
-          return;
-        sendCreated();
+          return true;
+        if (!sendCreated())
+          return false;
         reasoningIndex = nextIndex++;
         reasoningId = `rs_${meta.id}`;
-        push("response.output_item.added", {
+        if (!push("response.output_item.added", {
           type: "response.output_item.added",
           output_index: reasoningIndex,
           item: reasoningItem(reasoningId, "", "in_progress"),
-        });
-        push("response.reasoning_summary_part.added", {
+        }))
+          return false;
+        return push("response.reasoning_summary_part.added", {
           type: "response.reasoning_summary_part.added",
           item_id: reasoningId,
           output_index: reasoningIndex,
@@ -358,16 +357,18 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
       };
       const startMessage = () => {
         if (messageIndex >= 0)
-          return;
-        sendCreated();
+          return true;
+        if (!sendCreated())
+          return false;
         messageIndex = nextIndex++;
         messageId = `msg_${meta.id}`;
-        push("response.output_item.added", {
+        if (!push("response.output_item.added", {
           type: "response.output_item.added",
           output_index: messageIndex,
           item: messageItem(messageId, "", "in_progress"),
-        });
-        push("response.content_part.added", {
+        }))
+          return false;
+        return push("response.content_part.added", {
           type: "response.content_part.added",
           item_id: messageId,
           output_index: messageIndex,
@@ -375,8 +376,8 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           part: { type: "output_text", text: "", annotations: [] },
         });
       };
-      const finish = () => {
-        if (closed)
+      const finish = async () => {
+        if (lifecycle.closed)
           return;
         sendCreated();
         const output = [];
@@ -439,11 +440,10 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
             reasoningTokens: usage?.reasoningTokens ?? reasoningTokens,
           })),
         });
-        closed = true;
-        controller.close();
+        await lifecycle.complete(controller);
       };
-      const fail = (error) => {
-        if (closed)
+      const fail = async (error) => {
+        if (lifecycle.closed)
           return;
         sendCreated();
         const openAi = toOpenAiError(error);
@@ -454,125 +454,123 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           type: "response.failed",
           response: responseBody(meta, "failed", [], undefined, { code, message }),
         });
-        closed = true;
-        controller.close();
+        await lifecycle.complete(controller);
       };
-      for (;;) {
-        if (closed)
-          return;
-        let step;
-        try {
-          step = await iterator.next();
-        } catch (error) {
-          fail(error);
-          return;
-        }
-        if (closed)
-          return;
-        if (step.done) {
-          fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
-          return;
-        }
-        const event = step.value;
-        if (event.type === "reasoning") {
-          startReasoning();
-          reasoningText += event.text;
-          push("response.reasoning_summary_text.delta", {
-            type: "response.reasoning_summary_text.delta",
-            item_id: reasoningId,
-            output_index: reasoningIndex,
-            summary_index: 0,
-            delta: event.text,
-          });
-          return;
-        }
-        if (event.type === "delta") {
-          startMessage();
-          emittedText = true;
-          text += event.text;
-          push("response.output_text.delta", {
-            type: "response.output_text.delta",
-            item_id: messageId,
-            output_index: messageIndex,
-            content_index: 0,
-            delta: event.text,
-          });
-          return;
-        }
-        if (event.type === "final") {
-          if (!emittedText && event.text) {
-            startMessage();
+      try {
+        for (;;) {
+          if (lifecycle.closed)
+            return;
+          let step;
+          try {
+            step = await iterator.next();
+          } catch (error) {
+            await fail(error);
+            return;
+          }
+          if (lifecycle.closed)
+            return;
+          if (step.done) {
+            await fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
+            return;
+          }
+          const event = step.value;
+          if (event.type === "reasoning") {
+            reasoningText += event.text;
+            if (!startReasoning() || !push("response.reasoning_summary_text.delta", {
+              type: "response.reasoning_summary_text.delta",
+              item_id: reasoningId,
+              output_index: reasoningIndex,
+              summary_index: 0,
+              delta: event.text,
+            })) {
+              await lifecycle.abort(controller);
+            }
+            return;
+          }
+          if (event.type === "delta") {
             emittedText = true;
-            text = event.text;
-            push("response.output_text.delta", {
+            text += event.text;
+            if (!startMessage() || !push("response.output_text.delta", {
               type: "response.output_text.delta",
               item_id: messageId,
               output_index: messageIndex,
               content_index: 0,
               delta: event.text,
-            });
+            })) {
+              await lifecycle.abort(controller);
+            }
             return;
           }
-          continue;
-        }
-        if (event.type === "tool") {
-          sendCreated();
-          const calls = Array.isArray(event.calls) ? event.calls : [];
-          for (let index = 0; index < calls.length; index += 1) {
-            const call = calls[index];
-            const outputIndex = nextIndex++;
-            const itemId = `fc_${meta.id}_${outputIndex}`;
-            const callId = typeof call.id === "string" && call.id ? call.id : `call_${meta.id}_${outputIndex}`;
-            const withId = { id: callId, name: call.name, arguments: call.arguments };
-            const item = functionCallItem(itemId, withId);
-            toolText += `${call.name}${call.arguments}`;
-            push("response.output_item.added", {
-              type: "response.output_item.added",
-              output_index: outputIndex,
-              item: functionCallItem(itemId, withId, "in_progress", ""),
-            });
-            push("response.function_call_arguments.delta", {
-              type: "response.function_call_arguments.delta",
-              item_id: itemId,
-              output_index: outputIndex,
-              delta: call.arguments,
-            });
-            push("response.function_call_arguments.done", {
-              type: "response.function_call_arguments.done",
-              item_id: itemId,
-              output_index: outputIndex,
-              arguments: call.arguments,
-            });
-            push("response.output_item.done", {
-              type: "response.output_item.done",
-              output_index: outputIndex,
-              item,
-            });
-            items.set(outputIndex, item);
+          if (event.type === "final") {
+            if (!emittedText && event.text) {
+              emittedText = true;
+              text = event.text;
+              if (!startMessage() || !push("response.output_text.delta", {
+                type: "response.output_text.delta",
+                item_id: messageId,
+                output_index: messageIndex,
+                content_index: 0,
+                delta: event.text,
+              })) {
+                await lifecycle.abort(controller);
+              }
+              return;
+            }
+            continue;
           }
-          finish();
-          return;
+          if (event.type === "tool") {
+            sendCreated();
+            const calls = Array.isArray(event.calls) ? event.calls : [];
+            for (let index = 0; index < calls.length; index += 1) {
+              const call = calls[index];
+              const outputIndex = nextIndex++;
+              const itemId = `fc_${meta.id}_${outputIndex}`;
+              const callId = typeof call.id === "string" && call.id ? call.id : `call_${meta.id}_${outputIndex}`;
+              const withId = { id: callId, name: call.name, arguments: call.arguments };
+              const item = functionCallItem(itemId, withId);
+              toolText += `${call.name}${call.arguments}`;
+              push("response.output_item.added", {
+                type: "response.output_item.added",
+                output_index: outputIndex,
+                item: functionCallItem(itemId, withId, "in_progress", ""),
+              });
+              push("response.function_call_arguments.delta", {
+                type: "response.function_call_arguments.delta",
+                item_id: itemId,
+                output_index: outputIndex,
+                delta: call.arguments,
+              });
+              push("response.function_call_arguments.done", {
+                type: "response.function_call_arguments.done",
+                item_id: itemId,
+                output_index: outputIndex,
+                arguments: call.arguments,
+              });
+              push("response.output_item.done", {
+                type: "response.output_item.done",
+                output_index: outputIndex,
+                item,
+              });
+              items.set(outputIndex, item);
+            }
+            await finish();
+            return;
+          }
+          if (event.type === "error") {
+            await fail(event.error);
+            return;
+          }
+          if (event.type === "done") {
+            await finish();
+            return;
+          }
         }
-        if (event.type === "error") {
-          fail(event.error);
-          return;
-        }
-        if (event.type === "done") {
-          finish();
-          return;
-        }
+      } catch {
+        await lifecycle.abort(controller);
       }
     },
     async cancel(reason) {
-      if (closed)
-        return;
-      closed = true;
-      try {
-        onCancel?.(reason);
-      } catch {}
-      try {
-        await iterator.return?.(undefined);
-      } catch {}
+      await lifecycle.cancel(reason);
     },
   });
   return new Response(stream, {

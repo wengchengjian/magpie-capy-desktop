@@ -13,6 +13,7 @@ import {
   encodeToolCallStream,
   parseChatRequest,
 } from "../src/capy/protocol/openai.mjs"
+import { createStreamLifecycle } from "../src/capy/protocol/stream-lifecycle.mjs"
 import { buildPrompt, escapeForPrompt } from "../src/capy/domain/chat.mjs"
 import { PromptToolBridge, parseToolCalls } from "../src/capy/application/tools.mjs"
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream, stripMessageUserEnvelopes } from "../src/capy/application/tool-sniff.mjs"
@@ -1774,4 +1775,40 @@ test("ChatUseCase：流被提前关闭时 interrupt 使用未中止的信号", a
   await returned
   assert.equal(calls.interrupt, 1)
   assert.equal(calls.signalAborted[0], false)
+})
+
+test("sniffToolPrefix：上游抛出异常时不吞错返回空 200，而是把错误透传到事件流", async () => {
+  async function* failing() {
+    throw new CapyError("session_expired", "登录已失效")
+  }
+  const sniffed = await sniffToolPrefix(failing(), ["weather"])
+  assert.equal(sniffed.kind, "text")
+  const events = []
+  for await (const event of sniffed.events)
+    events.push(event)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, "error")
+  assert.equal(events[0].error.kind, "session_expired")
+  assert.equal(events[0].error.status, 401)
+})
+
+test("createStreamLifecycle：controller.enqueue 抛异常时仍关闭迭代器并触发 onFinish", async () => {
+  let returned = 0
+  let finished = 0
+  const iterator = {
+    async return() {
+      returned += 1
+      return { value: undefined, done: true }
+    },
+  }
+  const lifecycle = createStreamLifecycle(iterator, { onFinish: () => { finished += 1 } })
+  const brokenController = {
+    enqueue() { throw new TypeError("Invalid state: Controller is already closed") },
+    close() { throw new TypeError("Invalid state") },
+  }
+  assert.equal(lifecycle.enqueue(brokenController, new Uint8Array([1])), false)
+  assert.equal(lifecycle.closed, true)
+  await lifecycle.abort(brokenController)
+  assert.equal(returned, 1)
+  assert.equal(finished, 1)
 })

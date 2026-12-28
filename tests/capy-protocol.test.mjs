@@ -31,7 +31,9 @@ import {
   parseDesktopVersion,
 } from "../src/capy/adapters/capy/client-version.mjs"
 import { CapyAppClient } from "../src/capy/adapters/capy/app-client.mjs"
+import { CapyPublicClient } from "../src/capy/adapters/capy/public-client.mjs"
 import { ClerkClient } from "../src/capy/adapters/capy/clerk-client.mjs"
+import { requestJson } from "../src/capy/adapters/platform/http.mjs"
 import {
   combineCookieInputs,
   cookieCredentialOf,
@@ -745,4 +747,39 @@ test("mapUpstream 分类：401/402/403/429/404/400/409/5xx/未知", () => {
   assert.equal(internal.error.status, 502)
   assert.equal(CAPY_PUBLIC, "https://api.capy.ai/api/v1")
   assert.equal(CAPY_SIGN_IN_URL, "https://capy.ai/sign-in")
+})
+
+test("ClerkClient：403 WAF 不误判登录失效，408 映射 503", async () => {
+  const waf = new ClerkClient(fakeFetch(async () => jsonResponse({ message: "waf" }, 403)))
+  await assert.rejects(
+    () => waf.sessionJwt({ clientJwt: "c", sessionId: "s" }),
+    (error) => error instanceof CapyError && error.kind === "upstream_error" && error.status === 403,
+  )
+  const timeout = new ClerkClient(fakeFetch(async () => jsonResponse({ message: "timeout" }, 408)))
+  await assert.rejects(
+    () => timeout.sessionJwt({ clientJwt: "c", sessionId: "s" }),
+    (error) => error instanceof CapyError && error.kind === "upstream_unavailable" && error.status === 503,
+  )
+})
+
+test("requestJson 与 CapyPublicClient.streamThread：外部 signal 中止时直接抛 AbortError", async () => {
+  const controller = new AbortController()
+  const slowFetch = async (_url, init) => new Promise((_resolve, reject) => {
+    init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true })
+  })
+  const pendingReq = requestJson(slowFetch, "https://api.capy.ai/app/me", { signal: controller.signal }, 5000)
+  controller.abort()
+  await assert.rejects(() => pendingReq, (error) => error instanceof DOMException && error.name === "AbortError")
+
+  const streamCtrl = new AbortController()
+  const stalledStreamFetch = async () => new Response(new ReadableStream({ start() {} }), {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  })
+  const publicClient = new CapyPublicClient(stalledStreamFetch, { sseIdleMs: 5000 })
+  const iter = publicClient.streamThread("capy_key", "jam_1", streamCtrl.signal)[Symbol.asyncIterator]()
+  const nextChunk = iter.next()
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  streamCtrl.abort()
+  await assert.rejects(() => nextChunk, (error) => error instanceof DOMException && error.name === "AbortError")
 })

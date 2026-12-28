@@ -1,4 +1,5 @@
 import { CapyError, retryAfterSeconds, toOpenAiError } from "../domain/errors.mjs";
+import { createStreamLifecycle } from "./stream-lifecycle.mjs";
 export function parseChatRequest(body) {
   if (!isRecord(body))
     throw invalid("请求体必须是 JSON 对象");
@@ -264,31 +265,27 @@ export function encodeModelList(models, provider) {
     }))
   }), { status: 200, headers: { "content-type": "application/json; charset=utf-8" } });
 }
-export function encodeChatStream(events, meta, usage, onCancel) {
+export function encodeChatStream(events, meta, usage, onCancel, onFinish) {
   const encoder = new TextEncoder;
   const iterator = events[Symbol.asyncIterator]();
-  let closed = false;
+  const lifecycle = createStreamLifecycle(iterator, onCancel, onFinish);
   let roleSent = false;
   let emitted = false;
   let text = "";
   let toolText = "";
   const stream = new ReadableStream({
     async pull(controller) {
-      if (closed)
+      if (lifecycle.closed)
         return;
-      const push = (chunk) => {
-        if (closed)
-          return;
-        controller.enqueue(encoder.encode(chunk));
-      };
+      const push = (chunk) => lifecycle.enqueue(controller, encoder.encode(chunk));
       const sendRole = () => {
         if (roleSent)
-          return;
+          return true;
         roleSent = true;
-        push(encodeChunk(meta, { role: "assistant", content: "" }));
+        return push(encodeChunk(meta, { role: "assistant", content: "" }));
       };
-      const finish = () => {
-        if (closed)
+      const finish = async () => {
+        if (lifecycle.closed)
           return;
         push(encodeChunk(meta, {}, "stop"));
         if (usage) {
@@ -298,106 +295,102 @@ export function encodeChatStream(events, meta, usage, onCancel) {
           }));
         }
         push(SSE_DONE);
-        closed = true;
-        controller.close();
+        await lifecycle.complete(controller);
       };
-      const fail = (error) => {
-        if (closed)
+      const fail = async (error) => {
+        if (lifecycle.closed)
           return;
         push(encodeSseError(error));
-        closed = true;
-        controller.close();
+        await lifecycle.complete(controller);
       };
-      for (;; ) {
-        if (closed)
-          return;
-        let step;
-        try {
-          step = await iterator.next();
-        } catch (error) {
-          fail(error);
-          return;
-        }
-        if (closed)
-          return;
-        if (step.done) {
-          fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
-          return;
-        }
-        const event = step.value;
-        if (event.type === "reasoning") {
-          sendRole();
-          push(encodeReasoningDelta(meta, event.text));
-          return;
-        }
-        if (event.type === "delta") {
-          sendRole();
-          emitted = true;
-          text += event.text;
-          push(encodeContentDelta(meta, event.text));
-          return;
-        }
-        if (event.type === "final") {
-          if (!emitted && event.text) {
-            sendRole();
-            emitted = true;
-            text = event.text;
-            push(encodeContentDelta(meta, event.text));
+      try {
+        for (;; ) {
+          if (lifecycle.closed)
+            return;
+          let step;
+          try {
+            step = await iterator.next();
+          } catch (error) {
+            await fail(error);
             return;
           }
-          continue;
-        }
-        if (event.type === "tool") {
-          sendRole();
-          const calls = Array.isArray(event.calls) ? event.calls : [];
-          if (calls.length > 0) {
-            const mapped = calls.map((call, index) => ({
-              id: typeof call.id === "string" && call.id ? call.id : `call_${meta.id}_${index}`,
-              name: call.name,
-              arguments: call.arguments,
-            }));
-            toolText += mapped.map((call) => `${call.name}${call.arguments}`).join("");
-            push(encodeChunk(meta, {
-              tool_calls: mapped.map((call, index) => ({
-                index,
-                id: call.id,
-                type: "function",
-                function: { name: call.name, arguments: call.arguments }
-              }))
-            }));
+          if (lifecycle.closed)
+            return;
+          if (step.done) {
+            await fail(new CapyError("upstream_unavailable", "上游流在完成前中断"));
+            return;
           }
-          push(encodeChunk(meta, {}, "tool_calls"));
-          if (usage) {
-            push(encodeUsageChunk(meta, {
-              promptTokens: usage.promptTokens,
-              completionTokens: usage.estimateCompletionTokens(text + toolText)
-            }));
+          const event = step.value;
+          if (event.type === "reasoning") {
+            if (!sendRole() || !push(encodeReasoningDelta(meta, event.text))) {
+              await lifecycle.abort(controller);
+            }
+            return;
           }
-          push(SSE_DONE);
-          closed = true;
-          controller.close();
-          return;
+          if (event.type === "delta") {
+            emitted = true;
+            text += event.text;
+            if (!sendRole() || !push(encodeContentDelta(meta, event.text))) {
+              await lifecycle.abort(controller);
+            }
+            return;
+          }
+          if (event.type === "final") {
+            if (!emitted && event.text) {
+              emitted = true;
+              text = event.text;
+              if (!sendRole() || !push(encodeContentDelta(meta, event.text))) {
+                await lifecycle.abort(controller);
+              }
+              return;
+            }
+            continue;
+          }
+          if (event.type === "tool") {
+            sendRole();
+            const calls = Array.isArray(event.calls) ? event.calls : [];
+            if (calls.length > 0) {
+              const mapped = calls.map((call, index) => ({
+                id: typeof call.id === "string" && call.id ? call.id : `call_${meta.id}_${index}`,
+                name: call.name,
+                arguments: call.arguments,
+              }));
+              toolText += mapped.map((call) => `${call.name}${call.arguments}`).join("");
+              push(encodeChunk(meta, {
+                tool_calls: mapped.map((call, index) => ({
+                  index,
+                  id: call.id,
+                  type: "function",
+                  function: { name: call.name, arguments: call.arguments }
+                }))
+              }));
+            }
+            push(encodeChunk(meta, {}, "tool_calls"));
+            if (usage) {
+              push(encodeUsageChunk(meta, {
+                promptTokens: usage.promptTokens,
+                completionTokens: usage.estimateCompletionTokens(text + toolText)
+              }));
+            }
+            push(SSE_DONE);
+            await lifecycle.complete(controller);
+            return;
+          }
+          if (event.type === "error") {
+            await fail(event.error);
+            return;
+          }
+          if (event.type === "done") {
+            await finish();
+            return;
+          }
         }
-        if (event.type === "error") {
-          fail(event.error);
-          return;
-        }
-        if (event.type === "done") {
-          finish();
-          return;
-        }
+      } catch {
+        await lifecycle.abort(controller);
       }
     },
     async cancel(reason) {
-      if (closed)
-        return;
-      closed = true;
-      try {
-        onCancel?.(reason);
-      } catch {}
-      try {
-        await iterator.return?.(undefined);
-      } catch {}
+      await lifecycle.cancel(reason);
     }
   });
   return new Response(stream, {

@@ -498,8 +498,21 @@ export class ToolBridgeHub {
     if (!context || !session)
       return;
     const events = context.pendingEvents.splice(0);
-    for (const event of events)
+    for (const event of events) {
+      if (event?.type === "held_tool" && Array.isArray(event.calls)) {
+        const active = event.calls.filter((call) => !call?.id || context.pending.has(call.id));
+        if (active.length === 0)
+          continue;
+        session.push({ ...event, calls: active });
+        continue;
+      }
       session.push(event);
+    }
+  }
+  clearPendingEvents(jamId) {
+    const context = this.contexts.get(jamId);
+    if (context)
+      context.pendingEvents.length = 0;
   }
   emitHeld(context, event) {
     if (!context)
@@ -597,6 +610,14 @@ export class ToolBridgeHub {
     pending.settled = true;
     const context = this.contexts.get(pending.jamId);
     context?.pending.delete(pending.callId);
+    if (context) {
+      context.roundCalls = context.roundCalls.filter((entry) => entry.callId !== pending.callId);
+      context.pendingEvents = context.pendingEvents
+        .map((event) => event?.type === "held_tool" && Array.isArray(event.calls)
+          ? { ...event, calls: event.calls.filter((call) => call?.id !== pending.callId) }
+          : event)
+        .filter((event) => event?.type !== "held_tool" || (Array.isArray(event.calls) && event.calls.length > 0));
+    }
     if (context && context.pending.size === 0 && context.toolTimer) {
       clearTimeout(context.toolTimer);
       context.toolTimer = null;
@@ -693,7 +714,8 @@ export class ToolBridgeHub {
       jamId,
       realtime: options.realtime,
       token: options.token,
-      refreshToken: options.refreshToken
+      refreshToken: options.refreshToken,
+      accountKey: options.accountKey ?? ""
     });
     this.sessions.set(jamId, session);
     session.start();

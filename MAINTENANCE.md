@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.19` |
+| 当前版本 | `0.3.20` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.14.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -16,16 +16,21 @@
 ## 二、当前状态（2026-12-28）
 
 ```text
-功能分支    feat/capy-0.3.19
-版本        0.3.19
+功能分支    fix/issue-24-stability-0.3.20
+版本        0.3.20
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.14.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 32 个（另有 `src/capy/**` 50 个协议实现） |
-| `tests/` | 43 个 / 598 条（`node --test` 全过） |
+| `src/` 模块 | 32 个（另有 `src/capy/**` 52 个协议实现） |
+| `tests/` | 43 个 / 620 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
+
+0.3.20 本地验证
+
+- 620 项测试通过（较 0.3.19 新增 22 条回归单测），覆盖流式报错/工具调用/异常 `enqueue` 锁释放、中断优先于解锁、服务端卡 `busy` 轮换、`threadState` 401/403/429/402/5xx/`empty` 分类、非流式 `sniffToolPrefix` 异常透传、无头设备 `pong` 超时断链与 `streams` 清理、共享 `inflight` `AbortSignal` 隔离、实时流按账号退避与 90s 空闲超时、`ToolBridge` 并行工具续轮竞态、`NativeToolGuard` TTL/容量上限、Clerk 403/408、`refresh` 503 抖动与 `requestJson`/公共 SSE 中止。
+- 插件检查、文档检查、错误码、UA 与隐私扫描全过。
 
 0.3.19 本地验证
 

@@ -855,3 +855,48 @@ test("FileSecretStore：缺失状态返回 null；文件名做安全化；默认
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test("HeadlessDevice：心跳无 pong 超时后自动断链并清理挂起 streams；隧道断连返回 CapyError", async () => {
+  FakeWebSocket.instances = []
+  const base = tempDir()
+  const device = new HeadlessDevice({
+    credential: {
+      orgId: "org_1",
+      deviceId: "device_1",
+      name: "host",
+      token: "capyd_test_token",
+    },
+    WebSocketImpl: FakeWebSocket,
+    worktreeBase: base,
+    capability: "files",
+    hardware: hardwareInfo(),
+    pingIntervalMs: 15,
+    pongTimeoutMs: 20,
+  })
+  try {
+    const ready = device.ensure(3000)
+    await new Promise((resolve) => setImmediate(resolve))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.message(JSON.stringify({ type: "session-config", orgId: "org_1" }))
+    await ready
+    assert.equal(device.info.connected, true)
+
+    ws.message(JSON.stringify({ type: "open", streamId: 1, method: "POST", path: "/v1/invocations", headers: { "content-length": "999" } }))
+    assert.equal(device.streams.size, 1)
+
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    assert.equal(device.info.connected, false)
+    assert.equal(ws.readyState, 3)
+    assert.equal(device.streams.size, 0)
+
+    const reconnect = device.ensure(3000)
+    await new Promise((resolve) => setImmediate(resolve))
+    const ws2 = FakeWebSocket.instances[1]
+    ws2.close(1006, "dropped")
+    await assert.rejects(() => reconnect, (error) => error?.kind === "upstream_unavailable" && error?.status === 503 && error?.code === "device_connect_failed")
+  } finally {
+    device.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})

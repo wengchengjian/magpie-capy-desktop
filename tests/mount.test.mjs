@@ -251,12 +251,50 @@ test("checkin：Capy 无每日签到，返回 inactive", async () => {
   assert.match(result.message, /无每日签到/)
 })
 
-test("refresh：登录态不完整时抛 signIn expired", async () => {
+test("refresh：登录态不完整时抛 signIn expired；上游 503 抖动返回 undefined 不误杀账号", async () => {
   const plugin = await CapyAuthPlugin({ client: {} })
   await assert.rejects(
     () => plugin.auth.refresh({ type: "oauth", refresh: "refresh-only-credential" }),
     (error) => error?.signIn === "expired",
   )
+
+  const originalFetch = globalThis.fetch
+  const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url")
+  const payload = Buffer.from(JSON.stringify({ azp: "capy://app", sub: "user_1" })).toString("base64url")
+  const jwt = `${header}.${payload}.sig`
+  let clerkCalls = 0
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input.url
+    if (url.includes("/v1/client/sessions/") && url.includes("/tokens")) {
+      clerkCalls += 1
+      if (clerkCalls === 1)
+        return new Response(JSON.stringify({ jwt }), { status: 200, headers: { "content-type": "application/json" } })
+      return new Response(JSON.stringify({ message: "upstream down" }), { status: 503, headers: { "content-type": "application/json" } })
+    }
+    if (url.includes("/api/v1/models"))
+      return new Response(JSON.stringify({ message: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } })
+    return new Response("{}", { status: 503, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const p2 = await CapyAuthPlugin({ client: {} }, { prewarmDevice: false, proxy: false })
+    const res = await p2.auth.refresh({
+      type: "oauth",
+      access: "capy_old_key",
+      refresh: JSON.stringify({
+        v: 1,
+        clientJwt: "client-jwt",
+        sessionId: "sess_1",
+        orgId: "org_1",
+        userId: "user_1",
+        clientId: "0123456789abcdef0123456789abcdef",
+      }),
+      uid: "user_1",
+      metadata: { orgId: "org_1", userId: "user_1", clientId: "0123456789abcdef0123456789abcdef" },
+    })
+    assert.equal(res, undefined)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
 
 test("chat.headers 只给本 provider 的请求加头", async () => {

@@ -77,8 +77,8 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
     let step;
     try {
       step = await iterator.next();
-    } catch {
-      return asText();
+    } catch (error) {
+      return { kind: "text", events: replay([...buffered, { type: "error", error }], null) };
     }
     if (step.done)
       return asText();
@@ -535,6 +535,8 @@ async function* replay(buffered, iterator) {
   try {
     for (const event of buffered)
       yield event;
+    if (!iterator)
+      return;
     for (;; ) {
       const step = await iterator.next();
       if (step.done)
@@ -543,7 +545,7 @@ async function* replay(buffered, iterator) {
     }
   } finally {
     try {
-      await iterator.return?.(undefined);
+      await iterator?.return?.(undefined);
     } catch {}
   }
 }

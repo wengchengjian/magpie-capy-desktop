@@ -51,6 +51,7 @@ export class JamSession {
   realtime;
   token;
   refreshToken;
+  accountKey;
   queue = new EventQueue();
   controller = new AbortController();
   iterator = null;
@@ -66,6 +67,7 @@ export class JamSession {
     this.realtime = options.realtime;
     this.token = options.token;
     this.refreshToken = options.refreshToken;
+    this.accountKey = options.accountKey ?? "";
   }
   start() {
     if (this.iterator || this.closed)
@@ -74,6 +76,7 @@ export class JamSession {
       token: this.token,
       refreshToken: this.refreshToken,
       jamId: this.jamId,
+      accountKey: this.accountKey,
       signal: this.controller.signal,
       onSubscribed: () => {
         this.subscribed = true;
@@ -103,25 +106,37 @@ export class JamSession {
     if (!this.closed)
       this.queue.push(event);
   }
-  async waitSubscribed(timeoutMs = 5000) {
+  async waitSubscribed(timeoutMs = 5000, signal) {
+    if (signal?.aborted)
+      throw new DOMException("Aborted", "AbortError");
     if (this.subscribed || this.closed)
       return this.subscribed;
     let timer = null;
+    let onAbort = null;
     try {
-      await Promise.race([
+      const racers = [
         this.subscribedPromise,
         new Promise((resolve) => {
           timer = setTimeout(resolve, Math.max(1, timeoutMs));
           timer.unref?.();
         })
-      ]);
+      ];
+      if (signal) {
+        racers.push(new Promise((_resolve, reject) => {
+          onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }));
+      }
+      await Promise.race(racers);
     } finally {
       if (timer)
         clearTimeout(timer);
+      if (onAbort && signal)
+        signal.removeEventListener("abort", onAbort);
     }
     return this.subscribed;
   }
-  close() {
+  teardown(error) {
     if (this.closed)
       return;
     this.closed = true;
@@ -129,6 +144,15 @@ export class JamSession {
     try {
       this.iterator?.return?.();
     } catch {}
-    this.queue.close();
+    if (error !== undefined)
+      this.queue.fail(error);
+    else
+      this.queue.close();
+  }
+  fail(error) {
+    this.teardown(error);
+  }
+  close() {
+    this.teardown();
   }
 }

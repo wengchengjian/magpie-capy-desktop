@@ -36,6 +36,7 @@ export async function defaultSleep(ms, signal) {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
+    timer.unref?.();
     const onAbort = () => {
       clearTimeout(timer);
       reject(new DOMException("Aborted", "AbortError"));
@@ -48,6 +49,7 @@ function attemptSignal(outerSignal, timeoutMs) {
   let timer;
   if (timeoutMs !== undefined) {
     timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+    timer.unref?.();
   }
   const onOuterAbort = () => controller.abort(outerSignal?.reason);
   if (outerSignal) {
@@ -95,6 +97,7 @@ async function readTextWithTimeout(response, timeoutMs, outerSignal) {
   const abortPromise = new Promise((_resolve, reject) => {
     rejectAbort = reject;
     timer = setTimeout(() => reject(new DOMException("Aborted", "AbortError")), Math.max(1, timeoutMs));
+    timer.unref?.();
   });
   const onOuterAbort = () => rejectAbort?.(new DOMException("Aborted", "AbortError"));
   if (outerSignal) {
@@ -103,8 +106,13 @@ async function readTextWithTimeout(response, timeoutMs, outerSignal) {
     else
       outerSignal.addEventListener("abort", onOuterAbort, { once: true });
   }
+  const textPromise = response.text();
+  textPromise.catch(() => {});
   try {
-    return await Promise.race([response.text(), abortPromise]);
+    return await Promise.race([textPromise, abortPromise]);
+  } catch (error) {
+    void response.body?.cancel?.().catch(() => {});
+    throw error;
   } finally {
     if (timer !== undefined)
       clearTimeout(timer);
@@ -141,7 +149,7 @@ export async function requestJson(fetchImpl, url, init = {}, timeoutMs = 30000, 
   } catch (error) {
     if (isAbortError(error)) {
       if (outerSignal?.aborted) {
-        throw new CapyError("upstream_unavailable", `连接 Capy 失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+        throw new DOMException("Aborted", "AbortError");
       }
       throw new CapyError("upstream_timeout", "连接 Capy 超时，请检查网络/代理后重试", { cause: error });
     }

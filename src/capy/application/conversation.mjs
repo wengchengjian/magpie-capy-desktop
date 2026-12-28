@@ -105,9 +105,11 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
     toolHash: clean(raw.toolHash),
     needsProbe: raw.needsProbe === true,
     heldTool: raw.heldTool === true,
+    interruptPending: raw.interruptPending === true,
     lastUsed,
     busy: false,
     dropped: false,
+    busyProbes: 0,
     generation: Number.isInteger(raw.generation) && raw.generation > 0 ? raw.generation : 0,
   };
 }
@@ -219,6 +221,7 @@ export class ConversationRegistry {
         toolHash: entry.toolHash ?? "",
         needsProbe: entry.needsProbe === true,
         heldTool: entry.heldTool === true,
+        ...entry.interruptPending === true ? { interruptPending: true } : {},
         lastUsed: entry.lastUsed,
         generation: entry.generation,
       });
@@ -307,6 +310,20 @@ export class ConversationRegistry {
     return this.entries.get(key);
   }
 
+  makeLease(key, entry) {
+    let released = false;
+    return {
+      entry,
+      busy: false,
+      release: (options) => {
+        if (released)
+          return;
+        released = true;
+        this.release(key, entry, options);
+      },
+    };
+  }
+
   async acquire(key, { waitMs = 0 } = {}) {
     this.sweep();
     const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
@@ -318,15 +335,17 @@ export class ConversationRegistry {
           jamId: "",
           busy: true,
           dropped: false,
+          busyProbes: 0,
+          interruptPending: false,
           generation: 0,
           lastUsed: this.now(),
         };
         this.entries.set(key, created);
-        return { entry: created, busy: false, release: () => this.release(key, created) };
+        return this.makeLease(key, created);
       }
       if (!entry.busy) {
         entry.busy = true;
-        return { entry, busy: false, release: () => this.release(key, entry) };
+        return this.makeLease(key, entry);
       }
       if (Date.now() >= deadline)
         return { entry, busy: true, release: () => {} };
@@ -334,9 +353,33 @@ export class ConversationRegistry {
     }
   }
 
-  release(key, entry) {
+  resetLocked(key, previous) {
+    const current = this.entries.get(key);
+    const affectedAccount = current?.accountKey || previous?.accountKey || "";
+    if (previous)
+      previous.dropped = true;
+    if (current && current !== previous)
+      current.dropped = true;
+    const placeholder = {
+      key,
+      jamId: "",
+      busy: true,
+      dropped: false,
+      busyProbes: 0,
+      interruptPending: false,
+      generation: 0,
+      lastUsed: this.now(),
+    };
+    this.entries.set(key, placeholder);
+    if (affectedAccount)
+      this.persistAccount(affectedAccount);
+    return this.makeLease(key, placeholder);
+  }
+
+  release(key, entry, { touch = true } = {}) {
     entry.busy = false;
-    entry.lastUsed = this.now();
+    if (touch)
+      entry.lastUsed = this.now();
     if (!entry.jamId && this.entries.get(key) === entry) {
       entry.dropped = true;
       this.entries.delete(key);

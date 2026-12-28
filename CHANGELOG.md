@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.20 — 2026-12-28
+
+**修复流式报错后会话锁死 503，并全面加固流生命周期、设备隧道与错误分类（Fixes #24）**
+
+- 修复流式请求报错或命中工具调用后持续返回 `503 会话正在处理中，请稍后重试` 的死锁：`/chat/completions` 与 `/responses` 流式编码器结束、报错、取消或 `enqueue` 异常时统一关闭上游迭代器，确保 `chat.stream` 释放 `busy` 锁并中断线程；错误路径改为先完成 `interruptJam` 再释放锁，且不刷新 `lastUsed`。
+- 修复流式请求返回后 `AbortSignal` 监听被提前移除、工具桥 `JamSession` 不响应 `run.signal` 以及实时流缺少空闲超时的问题：补齐 90 秒实时流空闲超时，流启动前失败同样触发 `interruptJam` 并持久化 `interruptPending`；服务端连续 3 次探测仍 `busy` 时自动轮换新线程，避免单线程卡死 30 分钟；`threadState` 透出 401/403/429/402，不再把认证/暂停/限流/5xx 误报成「会话正在处理中」。
+- 修复非流式带工具请求在 `sniffToolPrefix` 吞掉上游异常、返回 HTTP 200 空回复的问题，改为透传错误事件。
+- 加固无头设备隧道与并发稳定性：`HeadlessDevice` 新增心跳 `pong` 超时断链与重连 `streams` 清理，连接失败返回 503/504 `CapyError`；`DeviceUseCase.ensure` 与 `sessionJwt` 按调用方隔离 `AbortSignal`；`RealtimeClient` 退避按账号隔离且 4001/4003 认证失败不触发全局退避；`ToolBridge` 续轮前先清理未执行并行工具避免重复吐出；`NativeToolGuard` 增加 TTL 与容量上限。
+- 修复刷新与请求底层错误分类：`refresh()` 遇到上游 5xx/429 抖动返回 `undefined` 不再误判登录失效；`ClerkClient` 将 403 WAF 与 408 超时分别映射为 403/503 而非 401；`requestJson` 与公共 SSE 流在外部 `signal` 中止时直抛 `AbortError` 并清理未完成响应体。
+
 ## 0.3.19 — 2026-12-28
 
 **适配 Capy Desktop 0.14.1，按计费渠道提供模型上下文窗口**

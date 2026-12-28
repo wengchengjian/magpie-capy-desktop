@@ -54,10 +54,13 @@ export class ClerkClient {
           ...retryAfter !== null ? { retryAfterMs: retryAfter } : {}
         });
       }
-      if (response.status >= 500) {
+      if (response.status >= 500 || response.status === 408) {
         throw new CapyError("upstream_unavailable", `Clerk 服务异常（HTTP ${response.status}），请稍后重试`, { detail });
       }
-      throw new CapyError("session_expired", `Capy 会话换票失败（HTTP ${response.status}），请重新登录`, { detail });
+      if (response.status === 401 || response.status === 404 || response.status === 422) {
+        throw new CapyError("session_expired", `Capy 会话换票失败（HTTP ${response.status}），请重新登录`, { detail });
+      }
+      throw new CapyError("upstream_error", `Clerk 拒绝了会话换票请求（HTTP ${response.status}）`, { status: response.status, detail });
     }
     const record = body;
     const jwt = typeof record?.jwt === "string" ? record.jwt : typeof record?.response?.jwt === "string" ? record.response.jwt : "";
@@ -92,10 +95,13 @@ export class ClerkClient {
           ...retryAfter !== null ? { retryAfterMs: retryAfter } : {}
         });
       }
-      if (response.status >= 500) {
+      if (response.status >= 500 || response.status === 408) {
         throw new CapyError("upstream_unavailable", `Clerk 服务异常（HTTP ${response.status}），请稍后重试`, { detail });
       }
-      throw new CapyError("session_expired", `读取 Clerk 会话失败（HTTP ${response.status}），请重新登录`, { detail });
+      if (response.status === 401 || response.status === 404 || response.status === 422) {
+        throw new CapyError("session_expired", `读取 Clerk 会话失败（HTTP ${response.status}），请重新登录`, { detail });
+      }
+      throw new CapyError("upstream_error", `Clerk 拒绝了会话读取请求（HTTP ${response.status}）`, { status: response.status, detail });
     }
     const record = body;
     const sessions = Array.isArray(record?.response?.sessions)

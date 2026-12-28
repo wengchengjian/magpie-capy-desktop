@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { accountKey } from "../../domain/account.mjs";
 import { CapyError, accountSuspendedError, isAccountSuspended } from "../../domain/errors.mjs";
+import { raceWithSignal } from "../../application/shared-inflight.mjs";
 import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
@@ -23,6 +24,7 @@ const STREAM_IDLE_TIMEOUT_MS = 60000;
 const BASH_OUTPUT_LIMIT = 4 * 1024 * 1024;
 const AUDIT_COMMAND_LIMIT = 200;
 const PING_INTERVAL_MS = 10000;
+const PONG_TIMEOUT_MS = 10000;
 const SUSPENDED_BACKOFF_MS = 60000;
 export function newInstallId() {
   return `inst_${randomUUID().replaceAll("-", "")}`;
@@ -831,7 +833,10 @@ export class HeadlessDevice {
   streams = new Map;
   roots = new JamRootRegistry;
   pingTimer = null;
+  pongTimer = null;
   connectTimer = null;
+  pingIntervalMs;
+  pongTimeoutMs;
   constructor(options) {
     this.credential = options.credential;
     this.versionProbe = options.versionProbe;
@@ -852,6 +857,8 @@ export class HeadlessDevice {
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
     this.nativeToolGuard = options.nativeToolGuard;
     this.toolBridge = options.toolBridge;
+    this.pingIntervalMs = Math.max(10, Number(options.pingIntervalMs) || PING_INTERVAL_MS);
+    this.pongTimeoutMs = Math.max(10, Number(options.pongTimeoutMs) || PONG_TIMEOUT_MS);
   }
   get info() {
     return {
@@ -871,18 +878,43 @@ export class HeadlessDevice {
     if (this.ready && this.ws?.readyState === 1)
       return;
     if (this.connectPromise)
-      return await this.connectPromise;
+      return await raceWithSignal(this.connectPromise, signal);
     this.connectPromise = this.connect(timeoutMs, signal);
+    this.connectPromise.catch(() => {});
     try {
       await this.connectPromise;
     } finally {
       this.connectPromise = null;
     }
   }
+  clearStreams() {
+    for (const stream of this.streams.values()) {
+      if (stream?.timer)
+        clearTimeout(stream.timer);
+    }
+    this.streams.clear();
+  }
+  clearPong() {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+  handleDeadSocket(reason) {
+    this.ready = false;
+    this.clearPing();
+    this.clearStreams();
+    const ws = this.ws;
+    this.ws = null;
+    try {
+      ws?.close(4000, reason);
+    } catch {}
+  }
   close() {
     this.closed = true;
     this.ready = false;
     this.clearPing();
+    this.clearStreams();
     if (this.connectTimer) {
       clearTimeout(this.connectTimer);
       this.connectTimer = null;
@@ -902,12 +934,23 @@ export class HeadlessDevice {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    this.clearPong();
   }
   startPing() {
     this.clearPing();
     this.pingTimer = setInterval(() => {
-      this.send({ type: "ping" });
-    }, PING_INTERVAL_MS);
+      if (this.pongTimer)
+        return;
+      if (!this.send({ type: "ping" })) {
+        this.handleDeadSocket("ping send failed");
+        return;
+      }
+      this.pongTimer = setTimeout(() => {
+        this.pongTimer = null;
+        this.handleDeadSocket("pong timeout");
+      }, this.pongTimeoutMs);
+      this.pongTimer.unref?.();
+    }, this.pingIntervalMs);
     this.pingTimer.unref?.();
   }
   async connect(timeoutMs, signal) {
@@ -915,6 +958,8 @@ export class HeadlessDevice {
       throw abortError();
     this.closed = false;
     this.ready = false;
+    this.clearPing();
+    this.clearStreams();
     const old = this.ws;
     if (old) {
       try {
@@ -947,7 +992,7 @@ export class HeadlessDevice {
     const timer = setTimeout(() => {
       if (this.ws !== ws)
         return;
-      const failure = new Error(`连接 Capy 设备隧道超时（${Math.round(timeoutMs / 1000)}s）`);
+      const failure = new CapyError("upstream_timeout", `连接 Capy 设备隧道超时（${Math.round(timeoutMs / 1000)}s）`);
       failure.code = "device_connect_timeout";
       this.readyReject?.(failure);
       try {
@@ -984,6 +1029,7 @@ export class HeadlessDevice {
     ws.addEventListener("message", (event) => {
       if (this.ws !== ws)
         return;
+      this.clearPong();
       this.onMessage(event);
     });
     ws.addEventListener("close", (event) => {
@@ -992,20 +1038,23 @@ export class HeadlessDevice {
       this.ready = false;
       this.ws = null;
       this.clearPing();
+      this.clearStreams();
       clearTimeout(timer);
       if (!this.readyResolve)
         return;
       const reason = String(event.reason || "");
       const rejected = [4001, 4003, 4401, 4403].includes(Number(event.code)) || /auth|token|unauthor|forbidden/iu.test(reason);
-      const failure = new Error(`Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
+      const failure = new CapyError("upstream_unavailable", `Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
       failure.code = rejected ? "device_token_rejected" : "device_connect_failed";
       this.readyReject?.(failure);
     });
     ws.addEventListener("error", () => {
       if (this.ws !== ws)
         return;
+      this.ready = false;
       this.clearPing();
-      const failure = new Error("Capy 设备隧道连接失败");
+      this.clearStreams();
+      const failure = new CapyError("upstream_unavailable", "Capy 设备隧道连接失败");
       failure.code = "device_connect_failed";
       this.readyReject?.(failure);
     });
@@ -1070,6 +1119,10 @@ export class HeadlessDevice {
       return;
     }
     const type = String(frame.type ?? "");
+    if (type === "pong") {
+      this.clearPong();
+      return;
+    }
     if (type === "ping") {
       this.send({ type: "pong" });
       return;
@@ -1239,7 +1292,7 @@ export class HeadlessDevice {
 }
 function tunnelError(error, prefix) {
   const message = `${prefix}：${error instanceof Error ? error.message : String(error)}`;
-  const failure = new Error(message, { cause: error });
+  const failure = new CapyError("upstream_unavailable", message, { cause: error });
   failure.code = /40[13]|unauthor|forbidden/iu.test(message) ? "device_token_rejected" : "device_connect_failed";
   return failure;
 }
@@ -1427,9 +1480,11 @@ export class HeadlessDeviceRuntime {
     const existing = this.devices.get(key);
     if (existing) {
       try {
-        await existing.ensure();
+        await existing.ensure(undefined, signal);
         return this.infoOf(existing);
       } catch (error) {
+        if (signal?.aborted)
+          throw error;
         existing.close();
         this.devices.delete(key);
         if (isAccountSuspended(error)) {
@@ -1632,7 +1687,7 @@ export class HeadlessDeviceRuntime {
   }
 }
 function abortError() {
-  const failure = new Error("连接 Capy 设备隧道已取消");
+  const failure = new CapyError("upstream_unavailable", "连接 Capy 设备隧道已取消");
   failure.code = "device_connect_aborted";
   return failure;
 }
