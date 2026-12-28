@@ -259,19 +259,24 @@ test("RealtimeClient：缺少 WebSocket 时标记不可用，isAvailable 变 fal
 })
 
 test("RealtimeClient：订阅后长时间无事件会触发空闲超时且不标记通道不可用", async () => {
-  FakeWebSocket.instances = []
-  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, idleTimeoutMs: 25, settleMs: 5 })
-  const iterator = client.stream({ token: "jwt", jamId: "jam_idle" })
-  const pending = iterator.next()
-  const ws = FakeWebSocket.instances[0]
-  ws.open()
-  ws.message(JSON.stringify({ type: "subscribed", scopes: ["jam:jam_idle"] }))
-  await assert.rejects(
-    () => pending,
-    (error) => error?.kind === "upstream_timeout" && error?.status === 504,
-  )
-  assert.equal(ws.readyState, 3)
-  assert.equal(client.isAvailable(), true)
+  const keepAlive = setTimeout(() => {}, 1000)
+  try {
+    FakeWebSocket.instances = []
+    const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, idleTimeoutMs: 25, settleMs: 5 })
+    const iterator = client.stream({ token: "jwt", jamId: "jam_idle" })
+    const pending = iterator.next()
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.message(JSON.stringify({ type: "subscribed", scopes: ["jam:jam_idle"] }))
+    await assert.rejects(
+      () => pending,
+      (error) => error?.kind === "upstream_timeout" && error?.status === 504,
+    )
+    assert.equal(ws.readyState, 3)
+    assert.equal(client.isAvailable(), true)
+  } finally {
+    clearTimeout(keepAlive)
+  }
 })
 
 test("RealtimeClient：按账号隔离熔断且 4001/4003 认证关闭不触发退避", async () => {
