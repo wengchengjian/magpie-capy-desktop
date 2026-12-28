@@ -1,6 +1,6 @@
 // Capy AI provider plugin for magpie
 //
-// 反代 Capy AI 客户端：对齐 Capy 桌面端 0.13.1 的请求头与 createJam 载荷，
+// 反代 Capy AI 客户端：对齐 Capy 桌面端 0.14.1 的请求头与 createJam 载荷，
 // 通过无头设备隧道把 magpie 的 OpenAI 兼容请求转成 Capy 原生线程与 SSE。
 // 协议实现参考 baiz329/magpie-capy-server（MIT），详见 NOTICE.md 与 docs/internals.md。
 
@@ -55,7 +55,6 @@ import {
   describeModel,
   EXTRA_FREE_MODELS,
   freeFirst,
-  mergeCatalog,
   reasoningModeOf,
   resolveModelId,
 } from "./src/capy/domain/model.mjs"
@@ -84,7 +83,7 @@ const MAX_CONCURRENCY = 2
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 const SESSION_HEADER = "x-capy-session"
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNTllMGIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlYTU4MGMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTExODI3Ii8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDIiIGZpbGw9InVybCgjZykiLz48dGV4dCB4PSI2NCIgeT0iODIiIGZvbnQtc2l6ZT0iNTQiIGZvbnQtZmFtaWx5PSJzeXN0ZW0tdWksc2Fucy1zZXJpZiIgZm9udC13ZWlnaHQ9IjgwMCIgZmlsbD0iI2ZmZmZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+QzwvdGV4dD48L3N2Zz4="
-const MODELS = STATIC_CATALOG
+const MODELS = [...STATIC_CATALOG, ...EXTRA_FREE_MODELS]
 const UNSUPPORTED_PARAMS = [
   "temperature", "top_p", "max_tokens", "max_completion_tokens",
   "presence_penalty", "frequency_penalty", "logit_bias", "stop",
@@ -106,7 +105,7 @@ function toMagpieModel(model, providerId, toolsEnabled) {
     status: "active",
     headers: {},
     options: {},
-    limit: {},
+    limit: model.context ? { context: model.context } : {},
     modalities: { input: ["text", "image"], output: ["text"] },
     capabilities: {
       temperature: false,
@@ -128,8 +127,7 @@ function modelMap(models, providerId, toolsEnabled) {
 }
 
 function staticModels(providerId = PROVIDER, toolsEnabled = true) {
-  const models = freeFirst(mergeCatalog(STATIC_CATALOG, EXTRA_FREE_MODELS))
-    .map((raw) => describeModel(raw, { toolsEnabled }))
+  const models = MODELS.map((raw) => describeModel(raw, { toolsEnabled }))
   return modelMap(models, providerId, toolsEnabled)
 }
 
@@ -341,7 +339,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger) })
   const catalog = new CatalogUseCase({
     publicPort: publicApi,
-    fallback: STATIC_CATALOG,
+    fallback: MODELS,
     toolsEnabled,
     cache,
   })

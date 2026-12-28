@@ -35,7 +35,7 @@ import {
 } from "../src/capy/adapters/capy/machine-path.mjs"
 import { machineResult } from "../src/capy/adapters/capy/device-tunnel.mjs"
 import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs"
-import { UA } from "../src/capy/adapters/capy/client-version.mjs"
+import { desktopUserAgent, UA } from "../src/capy/adapters/capy/client-version.mjs"
 
 class FakeWebSocket {
   static instances = []
@@ -287,7 +287,7 @@ test("installId 与 hardware 对齐桌面端格式", async () => {
   assert.equal("modelIdentifier" in cloud, false)
 })
 
-test("HeadlessDevice hello 对齐桌面端：desktop 0.13.1、desktop:true、installId、UA 头", async () => {
+test("HeadlessDevice hello 对齐桌面端：desktop 0.14.1、desktop:true、installId、UA 头", async () => {
   FakeWebSocket.instances = []
   const base = tempDir()
   const device = new HeadlessDevice({
@@ -330,7 +330,7 @@ test("HeadlessDevice hello 对齐桌面端：desktop 0.13.1、desktop:true、ins
     assert.equal(hello.os, process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux")
     assert.deepEqual(hello.workspaces, [])
     assert.equal(hello.worktreeBase, base)
-    assert.equal(hello.clientVersion, "desktop 0.13.1")
+    assert.equal(hello.clientVersion, "desktop 0.14.1")
     assert.equal(hello.desktop, true)
     assert.equal(hello.installId, "inst_01J00000000000000000000000")
     assert.equal(typeof hello.hardware, "object")
@@ -503,6 +503,7 @@ test("HeadlessDeviceRuntime 会把本机存在的设备工作区镜像到无头�
   FakeWebSocket.instances = []
   const linked = tempDir()
   const app = {
+    versionProbe: { currentVersion: async () => "0.14.2" },
     async sessionJwt() { return "jwt" },
     async listDevices() { return [{ id: "device_1", connected: true }] },
     async listDeviceWorkspaces() {
@@ -545,6 +546,8 @@ test("HeadlessDeviceRuntime 会把本机存在的设备工作区镜像到无头�
     const ws = FakeWebSocket.instances[0]
     ws.open()
     const hello = JSON.parse(ws.sent[0])
+    assert.equal(ws.options.headers["user-agent"], desktopUserAgent("0.14.2"))
+    assert.equal(hello.clientVersion, "desktop 0.14.2")
     assert.deepEqual(hello.workspaces, [{
       root: linked,
       repos: ["owner/repo"],
@@ -591,6 +594,21 @@ test("HeadlessDeviceRuntime：storedId/owns 识别本账号的无头设备，bin
   } finally {
     runtime.close()
   }
+})
+
+test("HeadlessDevice 在等待桌面版本时关闭会取消连接", async () => {
+  FakeWebSocket.instances = []
+  const device = new HeadlessDevice({
+    credential: {},
+    WebSocketImpl: FakeWebSocket,
+    hardware: hardwareInfo(),
+    versionProbe: { currentVersion: async () => "0.14.2" },
+  })
+  const pending = device.ensure()
+  device.close()
+  await Promise.resolve()
+  assert.equal(FakeWebSocket.instances.length, 0)
+  await assert.rejects(pending, { code: "device_connect_aborted" })
 })
 
 test("HeadlessDevice.ensure 支持 AbortSignal 取消连接", async () => {

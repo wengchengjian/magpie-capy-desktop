@@ -8,26 +8,32 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.18` |
+| 当前版本 | `0.3.19` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
-| 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
+| 定位 | Capy AI 的 magpie provider 插件：桌面端 0.14.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
 
-## 二、当前状态（2026-12-23）
+## 二、当前状态（2026-12-28）
 
 ```text
-分支        main（已提交并推送）
-版本        0.3.18
-协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
+功能分支    feat/capy-0.3.19
+版本        0.3.19
+协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.14.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 50 个协议实现） |
-| `tests/` | 43 个 / 596 条（`node --test` 全过） |
+| `tests/` | 43 个 / 598 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.3.18）：
+0.3.19 本地验证
+
+- 598 项测试通过，覆盖设备握手版本、探测期间关闭、账号模型目录、订阅窗口和静态快照。
+- 插件检查 45 项通过，文档检查 4 项通过，错误码、UA 和隐私扫描通过，自动评分 65/65。
+- 打包清单包含 171 个文件，含协议实现、静态模型表和文档。
+
+历史验证（0.3.18）
 
 - `node --test`：596 通过 / 0 失败（43 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；

@@ -89,11 +89,35 @@ async function withPlugin(fetchImpl, fn) {
       proxy: false,
     });
     const loader = await plugin.auth.loader(async () => authRecord(), { id: "capy" });
-    return await fn(loader);
+    return await fn(loader, plugin);
   } finally {
     globalThis.fetch = original;
   }
 }
+
+test("provider.models：同名模型按计费渠道取窗口，保留账号目录和推理档位", async () => {
+  const items = [
+    { id: "deepseek/deepseek-v4.1-flash-1214-ads" },
+    { id: "openai/gpt-5.6-sol", route: "member_seat", billing: "Codex", reasoningModes: ["low"] },
+    { id: "openai/gpt-5.6-terra", route: "member_seat", billing: "GitHub Copilot" },
+    { id: "openai/gpt-5.6-luna", route: "capy", billing: "Capy API" },
+    { id: "anthropic/claude-opus-4-6", route: "member_seat", billing: "Copilot" },
+    { id: "openai/gpt-5.5", route: "member_seat" },
+    { id: "new/unknown" },
+  ];
+  await withPlugin(async () => jsonResponse({ items }), async (_, plugin) => {
+    const models = await plugin.provider.models({}, { auth: authRecord() });
+    assert.deepEqual(Object.keys(models), items.map(item => item.id));
+    assert.equal(models["deepseek/deepseek-v4.1-flash-1214-ads"].free, true);
+    assert.deepEqual(Object.keys(models["openai/gpt-5.6-sol"].variants), ["low"]);
+    assert.equal(models["openai/gpt-5.6-sol"].limit.context, 400_000);
+    assert.equal(models["openai/gpt-5.6-terra"].limit.context, 1_050_000);
+    assert.equal(models["openai/gpt-5.6-luna"].limit.context, 1_050_000);
+    assert.equal(models["anthropic/claude-opus-4-6"].limit.context, 200_000);
+    assert.equal(models["openai/gpt-5.5"].limit.context, 400_000);
+    assert.deepEqual(models["new/unknown"].limit, {});
+  });
+});
 
 test("/responses：非流式返回 Responses 对象，走 createJam + 公共 SSE", async () => {
   const { fetchImpl, calls } = makeFetch({ assistantText: "你好" });

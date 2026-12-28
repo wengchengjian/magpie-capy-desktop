@@ -1,8 +1,8 @@
 export const CAPY_DOWNLOAD_URL = "https://capy.ai/download";
-export const FALLBACK_DESKTOP_VERSION = "0.13.1";
+export const FALLBACK_DESKTOP_VERSION = "0.14.1";
 export const DESKTOP_CHROME_VERSION = "156.0.8078.100";
 export const DESKTOP_ELECTRON_VERSION = "45.3.3";
-export const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.13.1 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36";
+export const UA = desktopUserAgent(FALLBACK_DESKTOP_VERSION);
 export const DEFAULT_VERSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_VERSION_TIMEOUT_MS = 1500;
 export const VERSION_FAILURE_TTL_MS = 5 * 60 * 1000;

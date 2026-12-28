@@ -8,7 +8,7 @@ import { CapyError, accountSuspendedError, isAccountSuspended } from "../../doma
 import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
-import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
+import { desktopUserAgent, FALLBACK_DESKTOP_VERSION } from "./client-version.mjs";
 import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
@@ -810,6 +810,7 @@ export async function machineResult(handler, params, context) {
 
 export class HeadlessDevice {
   credential;
+  versionProbe;
   WebSocketImpl;
   worktreeBase;
   workspace;
@@ -823,6 +824,7 @@ export class HeadlessDevice {
   toolBridge;
   ws = null;
   ready = false;
+  closed = false;
   connectPromise = null;
   readyResolve = null;
   readyReject = null;
@@ -832,6 +834,7 @@ export class HeadlessDevice {
   connectTimer = null;
   constructor(options) {
     this.credential = options.credential;
+    this.versionProbe = options.versionProbe;
     const Impl = options.WebSocketImpl ?? globalThis.WebSocket;
     if (typeof Impl !== "function") {
       throw new CapyError("upstream_unavailable", "当前运行时没有 WebSocket（需要 Bun / Node 22+）");
@@ -877,6 +880,7 @@ export class HeadlessDevice {
     }
   }
   close() {
+    this.closed = true;
     this.ready = false;
     this.clearPing();
     if (this.connectTimer) {
@@ -909,6 +913,7 @@ export class HeadlessDevice {
   async connect(timeoutMs, signal) {
     if (signal?.aborted)
       throw abortError();
+    this.closed = false;
     this.ready = false;
     const old = this.ws;
     if (old) {
@@ -918,12 +923,15 @@ export class HeadlessDevice {
       this.ws = null;
     }
     const hardware = this.hardware ?? await probeHardware();
+    const version = this.versionProbe ? await this.versionProbe.currentVersion() : FALLBACK_DESKTOP_VERSION;
+    if (this.closed || signal?.aborted)
+      throw abortError();
     let ws;
     try {
       ws = new this.WebSocketImpl(DEVICE_TUNNEL, {
         headers: {
           authorization: `Bearer ${this.credential.token}`,
-          "user-agent": UA,
+          "user-agent": desktopUserAgent(version),
           "x-capy-device-sso-refusal": "1"
         }
       });
@@ -967,7 +975,7 @@ export class HeadlessDevice {
         os: deviceOs(),
         workspaces: this.workspaces,
         worktreeBase: this.worktreeBase,
-        clientVersion: `desktop ${FALLBACK_DESKTOP_VERSION}`,
+        clientVersion: `desktop ${version}`,
         ...Object.keys(hardware).length > 0 ? { hardware } : {},
         desktop: true,
         ...this.credential.installId ? { installId: this.credential.installId } : {}
@@ -1530,6 +1538,7 @@ export class HeadlessDeviceRuntime {
     for (let attempt = 1;attempt <= 3; attempt += 1) {
       const device = new HeadlessDevice({
         credential,
+        versionProbe: this.app.versionProbe,
         capability: this.capability,
         ...this.workspace ? { workspace: this.workspace } : {},
         ...Array.isArray(workspaces) ? { workspaces } : {},

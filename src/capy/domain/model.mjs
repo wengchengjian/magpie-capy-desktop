@@ -1,13 +1,4 @@
 import { CapyError } from "./errors.mjs";
-const FREE_MODEL_IDS = new Set([
-  "particle/particle-1",
-  "zai/glm-5.3-flash-ads",
-  "deepseek/deepseek-v4.1-flash-ads"
-]);
-const ADS_MODEL_IDS = new Set([
-  "zai/glm-5.3-flash-ads",
-  "deepseek/deepseek-v4.1-flash-ads"
-]);
 export const EXTRA_FREE_MODELS = [
   {
     id: "zai/glm-5.3-flash-ads",
@@ -20,11 +11,13 @@ export const EXTRA_FREE_MODELS = [
     reasoningModes: ["none", "low", "high", "max"]
   }
 ];
+const FREE_MODEL_IDS = new Set([
+  "particle/particle-1",
+  ...EXTRA_FREE_MODELS.map(model => model.id),
+  "deepseek/deepseek-v4.1-flash-1214-ads"
+]);
 export function isFreeModel(id) {
   return FREE_MODEL_IDS.has(String(id).trim());
-}
-export function isAdsModel(id) {
-  return ADS_MODEL_IDS.has(String(id).trim());
 }
 function vendorOf(id) {
   const slash = id.indexOf("/");
@@ -50,6 +43,7 @@ export function describeModel(raw, options) {
     name,
     vendor: vendorOf(id),
     free: isFreeModel(id),
+    context: raw.context,
     reasoningModes,
     capabilities: {
       text: true,
@@ -60,12 +54,8 @@ export function describeModel(raw, options) {
     }
   };
 }
-export function mergeCatalog(live, extras = EXTRA_FREE_MODELS) {
-  const seen = new Set(live.map((item) => item.id));
-  return [...live, ...extras.filter((item) => !seen.has(item.id))];
-}
 export function freeFirst(models) {
-  return [...models].sort((a, b) => Number(isFreeModel(b.id)) - Number(isFreeModel(a.id)));
+  return [...models].sort((a, b) => Number(b.free) - Number(a.free));
 }
 export function resolveModelId(requested, models) {
   const wanted = typeof requested === "string" ? requested.trim() : "";
