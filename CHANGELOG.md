@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.22 — 2026-12-28
+
+**清洗混入思考内容的 `tool_calls` JSON 信封、放宽长会话请求体上限、优化免费广告模型报错体验并加固桌面端模型目录加载**
+
+- 修复 Claude Code 等客户端中模型把 `{"tool_calls":[...]}` 伪调用信封混入 `thinking` 思考块的问题：`sanitizeMessageUserStream` 跨分片流式剥离思考流里的 `tool_calls` JSON 信封（保留正常思考与非 `tool_calls` JSON）；同时 `RealtimeClient` 在连续内部 `turn-start` 思考段之间自动插入 `\n\n` 分隔，避免多轮思考粘连。
+- 放宽长会话请求限制：`MAX_REQUEST_BODY_BYTES` 从 2 MB 提升至 32 MB，`parseChatRequest` 的 `messages` 上限从 200 提升至 2000，解决 Codex 长会话触发 413 并被误判为上下文耗尽的问题。
+- 优化 Capy `-ads` 免费模型广告拦截体验：识别 `ads_required` / `Ads pay for this free model` 后直接快速失败返回 `403 upstream_error`（避免 502 重试死等 3 分钟，也避免 402/关键词触发 Magpie 30 分钟冷却），消息中附带独立换行的线程链接 `https://capy.ai/thread/<jamId>`；新增可选插件开关 `open-on-ads`（及环境变量 `MAGPIE_CAPY_OPEN_ON_ADS=1`，带每线程 60 秒冷却与严格 `jamId` 校验），开启后自动用系统默认浏览器打开该线程加载广告。
+- 加固桌面端 `/app/models` 目录加载：`CatalogUseCase` 对瞬时网络失败自动重试 1 次并记录告警；若仍降级到公开目录 `/api/v1/models` 仅缓存 15 秒（不再锁死 10 分钟），且已加载过桌面目录时保留上次结果；请求命中 `model_not_found` 时自动 `forceRefresh` 重试一次，防止重启抖动导致 `-ads` 免费模型 404 消失。
+
 ## 0.3.21 — 2026-12-28
 
 **拉取桌面端 `/app/models` 免费模型目录，修复 Codex 误劫持内部 worktree 探测命令与实时流长时间卡死**

@@ -1,6 +1,7 @@
 import { accountKey } from "../domain/account.mjs";
 import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from "../domain/chat.mjs";
 import { CapyError, isAccountSuspended, isAuthError } from "../domain/errors.mjs";
+import { threadUrl } from "../adapters/capy/endpoints.mjs";
 import { DeviceUseCase } from "./device.mjs";
 import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
 import { SharedInflight } from "./shared-inflight.mjs";
@@ -490,10 +491,12 @@ export class ChatUseCase {
       }
     };
     const finishWithError = async function* (error) {
+      const activeJamId = thread?.id || entry?.jamId || "";
+      const surfaced = enhanceAdsError(error, activeJamId, this.options.onAdsRequired);
       await ensureInterrupted();
       finalizeOnError();
-      yield { type: "error", error };
-    };
+      yield { type: "error", error: surfaced };
+    }.bind(this);
     try {
     let prompt = "";
     const deltaText = () => {
@@ -1263,11 +1266,36 @@ function mapJamError(code, message) {
     return new CapyError("upstream_error", message, { status: 403, detail: code });
   if (code === "rate_limited")
     return new CapyError("rate_limited", message, { detail: code });
+  if (/ads[_-]?(?:required|blocked|limit|gate)/iu.test(code) || /ads pay for this free model/iu.test(String(message ?? "")))
+    return new CapyError("upstream_error", message, { status: 403, detail: code || "ads_required" });
   if (/quota|credit/iu.test(code))
     return new CapyError("insufficient_quota", message, { detail: code });
   if (/ModelSelection/iu.test(code))
     return new CapyError("model_not_found", message, { detail: code });
   return new CapyError("upstream_error", message, { detail: code });
+}
+function isAdsGateError(error) {
+  if (!error)
+    return false;
+  const detail = typeof error.detail === "string" ? error.detail : "";
+  const message = typeof error.message === "string" ? error.message : "";
+  return /ads[_-]?(?:required|blocked|limit|gate)/iu.test(detail) || /ads pay for this free model/iu.test(message);
+}
+function enhanceAdsError(error, jamId, onAdsRequired) {
+  if (!isAdsGateError(error))
+    return error;
+  const url = jamId ? threadUrl(jamId) : "";
+  if (url) {
+    try {
+      onAdsRequired?.({ jamId, url, error });
+    } catch {}
+  }
+  const base = "Capy 免费广告模型需要先在网页或桌面端打开该线程加载广告后再重试，或切换其他模型";
+  const nextMessage = url ? `${base}\n线程链接: ${url}` : base;
+  return new CapyError("upstream_error", nextMessage, {
+    status: 403,
+    detail: typeof error.detail === "string" && error.detail ? error.detail : "ads_required",
+  });
 }
 function isAbort(error) {
   return error instanceof DOMException && error.name === "AbortError";

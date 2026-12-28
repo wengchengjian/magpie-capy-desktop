@@ -3,49 +3,104 @@ import { describeModel } from "../domain/model.mjs";
 import { CapyError, isAuthError } from "../domain/errors.mjs";
 import { keyHash } from "./key-hash.mjs";
 const DEFAULT_TTL_MS = 10 * 60000;
+const DEGRADED_TTL_MS = 15_000;
+const DESKTOP_RETRY_DELAY_MS = 400;
+
+function sleep(ms, signal) {
+  if (ms <= 0)
+    return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
 
 export class CatalogUseCase {
   options;
+  lastDesktopByKey = new Map;
   constructor(options) {
     this.options = options;
   }
-  async load(apiKey, signal, session) {
+  async load(apiKey, signal, session, options = {}) {
     const scope = session?.orgId ? `${accountKey(session)}:${session.orgId}` : "";
     const cacheKey = `catalog:${await keyHash(scope ? `${apiKey}:${scope}` : apiKey)}`;
-    const hit = this.options.cache?.get(cacheKey);
-    if (hit)
-      return hit;
-    const snapshot = await this.loadSnapshot(apiKey, signal, session);
-    this.options.cache?.set(cacheKey, snapshot, this.options.cacheTtlMs ?? DEFAULT_TTL_MS);
+    const forceRefresh = options?.forceRefresh === true;
+    if (!forceRefresh) {
+      const hit = this.options.cache?.get(cacheKey);
+      if (hit)
+        return hit;
+    }
+    const { snapshot, degraded } = await this.loadSnapshot(apiKey, signal, session, cacheKey);
+    const ttlMs = degraded
+      ? this.options.degradedCacheTtlMs ?? DEGRADED_TTL_MS
+      : this.options.cacheTtlMs ?? DEFAULT_TTL_MS;
+    this.options.cache?.set(cacheKey, snapshot, ttlMs);
     return snapshot;
   }
   async loadDesktopItems(session, signal) {
     if (!session?.clerk || !session?.orgId || typeof this.options.appPort?.listModels !== "function")
       return null;
-    try {
-      const jwt = typeof this.options.getJwt === "function"
-        ? await this.options.getJwt(session, signal)
-        : await this.options.appPort.sessionJwt(session.clerk, signal);
-      const desktop = await this.options.appPort.listModels(jwt, session.orgId, signal, session.clientId);
-      if (Array.isArray(desktop?.items) && desktop.items.length > 0)
-        return desktop.items;
-    } catch {
-      return null;
+    const retryDelayMs = this.options.desktopRetryDelayMs ?? DESKTOP_RETRY_DELAY_MS;
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal?.aborted)
+        return null;
+      try {
+        const jwt = typeof this.options.getJwt === "function"
+          ? await this.options.getJwt(session, signal)
+          : await this.options.appPort.sessionJwt(session.clerk, signal);
+        const desktop = await this.options.appPort.listModels(jwt, session.orgId, signal, session.clientId);
+        if (Array.isArray(desktop?.items) && desktop.items.length > 0)
+          return desktop.items;
+        return null;
+      } catch (error) {
+        lastError = error;
+        if (isAuthError(error) || signal?.aborted)
+          break;
+        if (attempt === 0)
+          await sleep(retryDelayMs, signal);
+      }
+    }
+    if (lastError) {
+      this.options.logger?.warn?.("capy desktop models probe failed", {
+        message: lastError instanceof Error ? lastError.message : String(lastError),
+      });
     }
     return null;
   }
-  async loadSnapshot(apiKey, signal, session) {
+  async loadSnapshot(apiKey, signal, session, cacheKey) {
+    const expectsDesktop = Boolean(session?.clerk && session?.orgId && typeof this.options.appPort?.listModels === "function");
     const desktopItems = await this.loadDesktopItems(session, signal);
     if (desktopItems) {
-      return {
+      const snapshot = {
         models: this.describe(desktopItems)
       };
+      if (cacheKey)
+        this.lastDesktopByKey.set(cacheKey, snapshot);
+      return { snapshot, degraded: false };
+    }
+    if (expectsDesktop && cacheKey && this.lastDesktopByKey.has(cacheKey)) {
+      return { snapshot: this.lastDesktopByKey.get(cacheKey), degraded: true };
     }
     try {
       const live = await this.options.publicPort.listModels(apiKey, signal);
       return {
-        models: this.describe(live.items),
-        ...live.default ? { default: live.default } : {}
+        snapshot: {
+          models: this.describe(live.items),
+          ...live.default ? { default: live.default } : {}
+        },
+        degraded: expectsDesktop,
       };
     } catch (error) {
       if (isAuthError(error))
@@ -54,7 +109,10 @@ export class CatalogUseCase {
         throw new CapyError("upstream_unavailable", "Capy 模型目录不可用", { cause: error });
       }
       return {
-        models: this.describe(this.options.fallback)
+        snapshot: {
+          models: this.describe(this.options.fallback)
+        },
+        degraded: true,
       };
     }
   }

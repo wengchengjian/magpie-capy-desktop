@@ -48,6 +48,8 @@ function mapProviderError(event) {
     mapped = mapUpstream(401, body, message);
   else if (/forbidden/iu.test(code))
     mapped = mapUpstream(403, body, message);
+  else if (/ads[_-]?(?:required|blocked|limit|gate)/iu.test(code) || /ads pay for this free model/iu.test(message))
+    mapped = new CapyError("upstream_error", message, { status: 403, detail: code || "ads_required" });
   else if (/quota|credit/iu.test(code))
     mapped = mapUpstream(402, body, message);
   else if (/model/iu.test(code))
@@ -267,6 +269,8 @@ export class RealtimeClient {
     let emittedText = "";
     let finalMessageSeen = false;
     let nativeToolPending = false;
+    let reasoningEmittedInTurn = false;
+    let needsReasoningSeparator = false;
     const messageInputs = new Map();
     let settled = false;
     let lastToken = token;
@@ -494,7 +498,10 @@ export class RealtimeClient {
       if (!text || finalMessageSeen)
         return;
       this.clearUnavailable(accountKey);
-      push({ type: "reasoning", text });
+      const out = needsReasoningSeparator && !text.startsWith("\n") ? `\n\n${text}` : text;
+      needsReasoningSeparator = false;
+      reasoningEmittedInTurn = true;
+      push({ type: "reasoning", text: out });
     };
     const handleDelta = (delta) => {
       if (!delta || typeof delta !== "object" || Array.isArray(delta))
@@ -604,6 +611,10 @@ export class RealtimeClient {
       }
       if (type === "turn-start" || type === "run-start" || type === "compaction-start") {
         resetIdleTimer();
+        if (type === "turn-start" && reasoningEmittedInTurn) {
+          needsReasoningSeparator = true;
+          reasoningEmittedInTurn = false;
+        }
         if (type !== "compaction-start")
           nativeToolPending = false;
         clearSettle();
