@@ -562,8 +562,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               })
               delete record.type
               return record
-            } catch {
-              throw Object.assign(new Error("Capy 登录已失效，请重新登录"), { signIn: "expired" })
+            } catch (error) {
+              if (isAuthError(error))
+                throw Object.assign(new Error("Capy 登录已失效，请重新登录"), { signIn: "expired" })
+              return undefined
             }
           })
         } catch (error) {
@@ -650,11 +652,15 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 return encodeErrorResponse(new CapyError("invalid_request", "previous_response_id 不存在或已过期"))
               let activeThreadId = ""
               let canceled = false
+              let abortCleanupDeferred = false
               const cancelActive = () => {
                 canceled = true
                 if (activeThreadId) void chat.cancel(session, activeThreadId)
               }
               const onAbort = () => cancelActive()
+              const cleanupAbort = () => {
+                signal?.removeEventListener("abort", onAbort)
+              }
               signal?.addEventListener("abort", onAbort, { once: true })
               try {
                 const run = {
@@ -689,12 +695,14 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 const allowedNames = (requestBody.tools ?? []).map((tool) => tool.function.name)
                 const wantsTools = toolsEnabled && (requestBody.tools?.length ?? 0) > 0
                 const encodeText = async (streamEvents) => {
+                  const streamHooks = { onCancel, onFinish: cleanupAbort }
                   if (isResponses) {
                     if (requestBody.stream) {
+                      abortCleanupDeferred = true
                       return encodeResponsesStream(streamEvents, meta, {
                         promptTokens,
                         estimateCompletionTokens: estimateTokens,
-                      }, onCancel)
+                      }, streamHooks)
                     }
                     const output = await collectOutput(streamEvents)
                     return encodeResponsesCompletion({
@@ -711,10 +719,11 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                     })
                   }
                   if (requestBody.stream) {
+                    abortCleanupDeferred = true
                     return encodeChatStream(streamEvents, meta, {
                       promptTokens,
                       estimateCompletionTokens: estimateTokens,
-                    }, onCancel)
+                    }, streamHooks)
                   }
                   const output = await collectOutput(streamEvents)
                   return encodeCompletion(meta.id, meta.model, meta.created, output.text, {
@@ -755,7 +764,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 }
                 return await encodeText(events)
               } finally {
-                signal?.removeEventListener("abort", onAbort)
+                if (!abortCleanupDeferred)
+                  cleanupAbort()
               }
             } catch (error) {
               return encodeErrorResponse(error)

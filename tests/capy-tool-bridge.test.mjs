@@ -757,3 +757,64 @@ test("ChatUseCase：原生工具回退后流报错保留映射，重试复用同
   assert.equal(harness.calls.sendMessage.length, 1)
   assert.equal(harness.calls.sendMessage[0].jamId, jamId)
 })
+
+test("ChatUseCase：续轮前先 fail 未执行并行工具并清空滞留 pendingEvents，避免 Turn 2 误吐已失败调用", async () => {
+  let jamId = ""
+  const responses = new Map()
+  const harness = chatHarness({
+    async* realtime(call) {
+      if (call === 1) {
+        await sleep(2)
+        jamId = harness.calls.create[0].jamId
+        harness.toolBridge.hold(jamId, {
+          invocationId: "inv_1",
+          handler: "bash",
+          params: { command: "echo 1" },
+          respond: (env) => responses.set("inv_1", env),
+        })
+        await sleep(30)
+        return
+      }
+      await sleep(10)
+      yield { type: "delta", text: "turn2-ok" }
+      yield { type: "done" }
+    },
+  })
+  const session = sessionOf()
+  const tools = [bashTool]
+  const turn1 = []
+  for await (const event of harness.chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+    tools,
+  }, { modelId: "m" })) {
+    turn1.push(event)
+  }
+  assert.equal(turn1.length, 1)
+  assert.equal(turn1[0].type, "tool")
+  const call1Id = turn1[0].calls[0].id
+
+  const lateHold = harness.toolBridge.hold(jamId, {
+    invocationId: "inv_2",
+    handler: "bash",
+    params: { command: "echo 2" },
+    respond: (env) => responses.set("inv_2", env),
+  })
+  assert.equal(lateHold.held, true)
+  await sleep(25)
+
+  const turn2 = []
+  for await (const event of harness.chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "", toolCalls: [{ id: call1Id, name: "bash", arguments: JSON.stringify({ command: "echo 1" }) }] },
+      { role: "tool", toolCallId: call1Id, name: "bash", content: "1" },
+    ],
+    tools,
+  }, { modelId: "m" })) {
+    turn2.push(event)
+  }
+  assert.deepEqual(turn2, [{ type: "delta", text: "turn2-ok" }, { type: "done" }])
+  assert.equal(responses.get("inv_2")?.result?.isError, true)
+})

@@ -257,3 +257,41 @@ test("RealtimeClient：缺少 WebSocket 时标记不可用，isAvailable 变 fal
   )
   assert.equal(client.isAvailable(), false)
 })
+
+test("RealtimeClient：订阅后长时间无事件会触发空闲超时且不标记通道不可用", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, idleTimeoutMs: 25, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_idle" })
+  const pending = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(JSON.stringify({ type: "subscribed", scopes: ["jam:jam_idle"] }))
+  await assert.rejects(
+    () => pending,
+    (error) => error?.kind === "upstream_timeout" && error?.status === 504,
+  )
+  assert.equal(ws.readyState, 3)
+  assert.equal(client.isAvailable(), true)
+})
+
+test("RealtimeClient：按账号隔离熔断且 4001/4003 认证关闭不触发退避", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+
+  const authIter = client.stream({ token: "jwt", jamId: "jam_auth", accountKey: "acct_a" })
+  const authPending = authIter.next()
+  const wsAuth = FakeWebSocket.instances[0]
+  wsAuth.open()
+  wsAuth.close(4001, "unauthorized")
+  await assert.rejects(() => authPending, (e) => e instanceof RealtimeUnavailableError && e.code === "realtime_auth_failed")
+  assert.equal(client.isAvailable("acct_a"), true)
+
+  const failIter = client.stream({ token: "jwt", jamId: "jam_fail", accountKey: "acct_a" })
+  const failPending = failIter.next()
+  const wsFail = FakeWebSocket.instances[1]
+  wsFail.open()
+  wsFail.close(1006, "")
+  await assert.rejects(() => failPending, (e) => e instanceof RealtimeUnavailableError)
+  assert.equal(client.isAvailable("acct_a"), false)
+  assert.equal(client.isAvailable("acct_b"), true)
+})

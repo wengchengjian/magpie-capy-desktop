@@ -1,18 +1,20 @@
 import { accountKey } from "../domain/account.mjs";
 import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from "../domain/chat.mjs";
-import { CapyError, isAccountSuspended } from "../domain/errors.mjs";
+import { CapyError, isAccountSuspended, isAuthError } from "../domain/errors.mjs";
 import { DeviceUseCase } from "./device.mjs";
 import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
+import { SharedInflight } from "./shared-inflight.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, rewriteCapyTools } from "./tool-bridge.mjs";
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
 const STALE_PROBE_MS = 90_000;
+const MAX_CONSECUTIVE_BUSY_PROBES = 3;
 
 export class ChatUseCase {
   options;
   jwtCache = new Map;
-  jwtInflight = new Map;
+  jwtInflight = new SharedInflight();
   constructor(options) {
     this.options = options;
   }
@@ -42,6 +44,7 @@ export class ChatUseCase {
       toolChoice: request.toolChoice,
       parallel: request.parallelToolCalls !== false,
       onTimeout: () => {
+        this.options.nativeToolGuard?.unblock(jamId);
         void this.interruptJamForTimeout(session, jamId);
       }
     });
@@ -52,10 +55,40 @@ export class ChatUseCase {
     this.options.nativeToolGuard?.block(jamId, blockReason);
     return context;
   }
+  async interruptWithTimeout(jwt, orgId, jamId, clientId = "") {
+    try {
+      const interruptSignal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(5000)
+        : undefined;
+      await this.options.app.interruptJam(jwt, orgId, jamId, interruptSignal, clientId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async probeEntry(jwt, session, targetEntry, signal) {
+    let triedInterrupt = false;
+    if (targetEntry.interruptPending === true) {
+      triedInterrupt = true;
+      await this.interruptWithTimeout(jwt, session.orgId, targetEntry.jamId, session.clientId);
+    }
+    let state = await this.threadState(jwt, session.orgId, targetEntry.jamId, signal, session.clientId);
+    if (state === "busy" && targetEntry.needsProbe === true && !triedInterrupt) {
+      await this.interruptWithTimeout(jwt, session.orgId, targetEntry.jamId, session.clientId);
+      state = await this.threadState(jwt, session.orgId, targetEntry.jamId, signal, session.clientId, 4);
+    }
+    if (state === "idle" || state === "failed" || state === "missing") {
+      targetEntry.interruptPending = false;
+      targetEntry.busyProbes = 0;
+    } else if (state === "busy") {
+      targetEntry.busyProbes = (targetEntry.busyProbes ?? 0) + 1;
+    }
+    return state;
+  }
   async interruptJamForTimeout(session, jamId) {
     try {
       const jwt = await this.sessionJwt(session);
-      await this.options.app.interruptJam(jwt, session.orgId, jamId, undefined, session.clientId);
+      await this.interruptWithTimeout(jwt, session.orgId, jamId, session.clientId);
     } catch {}
   }
   async* stream(session, request, run = {}) {
@@ -73,7 +106,7 @@ export class ChatUseCase {
       : "";
     const realtimeClient = this.options.realtime;
     const realtimeAvailable = Boolean(realtimeClient)
-      && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable());
+      && (typeof realtimeClient.isAvailable !== "function" || realtimeClient.isAvailable(account));
     const toolBridgeHub = this.options.toolBridge;
     let toolBridgeActive = Boolean(toolBridgeHub && clientTools.length > 0 && realtimeAvailable);
     const pendingCallIdsOf = (jamId) => new Set((toolBridgeHub?.pendingFor(jamId) ?? []).map((pending) => pending.callId));
@@ -152,20 +185,30 @@ export class ChatUseCase {
         let alive = true;
         const pendingToolResults = matchedToolResultsOf(request.messages, reuseEntry.jamId);
         if (pendingToolResults.length === 0 && (reuseEntry.needsProbe === true || this.options.clock.now() - reuseEntry.lastUsed > STALE_PROBE_MS)) {
-          const state = await this.threadState(jwt, session.orgId, reuseEntry.jamId, run.signal, session.clientId);
+          let state;
+          try {
+            state = await this.probeEntry(jwt, session, reuseEntry, run.signal);
+          } catch (error) {
+            if (isAccountSuspended(error))
+              this.options.device.noteSuspended?.(session);
+            release({ touch: false });
+            release = () => {};
+            acquired = null;
+            throw error;
+          }
           if (state === "idle" || state === "failed") {
             alive = true;
           } else if (state === "missing") {
             alive = false;
             reuseFailure = new CapyError("invalid_request", "previous_response_id 对应的线程当前不可复用，请重发完整对话历史");
           } else if (state === "aborted") {
-            release();
+            release({ touch: false });
             release = () => {};
             acquired = null;
             throw new DOMException("Aborted", "AbortError");
           } else {
             alive = false;
-            reuseFailure = new CapyError("upstream_unavailable", state === "waiting" ? "会话正在等待人工处理，请稍后重试" : "会话正在处理中，请稍后重试");
+            reuseFailure = new CapyError("upstream_unavailable", probeUnavailableMessage(state));
           }
         }
         if (alive) {
@@ -182,7 +225,7 @@ export class ChatUseCase {
             else
               reuseEntry.dropped = true;
           }
-          release();
+          release({ touch: false });
           release = () => {};
           acquired = null;
           reuseEntry = undefined;
@@ -243,19 +286,31 @@ export class ChatUseCase {
               let alive = true;
               const pendingToolResults = matchedToolResultsOf(request.messages, candidate.jamId);
               if (pendingToolResults.length === 0 && (candidate.needsProbe === true || this.options.clock.now() - candidate.lastUsed > STALE_PROBE_MS)) {
-                const state = await this.threadState(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
+                let state;
+                try {
+                  state = await this.probeEntry(jwt, session, candidate, run.signal);
+                } catch (error) {
+                  if (isAccountSuspended(error))
+                    this.options.device.noteSuspended?.(session);
+                  release({ touch: false });
+                  release = () => {};
+                  acquired = null;
+                  throw error;
+                }
                 if (state === "idle" || state === "failed") {
                   alive = true;
                 } else if (state === "missing") {
                   alive = false;
                 } else if (state === "aborted") {
-                  release();
+                  release({ touch: false });
                   release = () => {};
                   acquired = null;
                   throw new DOMException("Aborted", "AbortError");
+                } else if (state === "busy" && !deltaConversation && (candidate.busyProbes ?? 0) >= MAX_CONSECUTIVE_BUSY_PROBES) {
+                  alive = false;
                 } else {
                   alive = false;
-                  reuseFailure = new CapyError("upstream_unavailable", state === "waiting" ? "会话正在等待人工处理，请稍后重试" : "会话正在处理中，请稍后重试");
+                  reuseFailure = new CapyError("upstream_unavailable", probeUnavailableMessage(state));
                 }
               }
               if (alive) {
@@ -275,26 +330,34 @@ export class ChatUseCase {
                   prefixHash = candidate.prefixHash;
                 }
               } else if (reuseFailure) {
-                release();
+                release({ touch: false });
                 release = () => {};
                 acquired = null;
+              } else if (deltaConversation) {
+                this.options.conversations.drop(key);
+                reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
+                release({ touch: false });
+                release = () => {};
+                acquired = null;
+              } else if (typeof this.options.conversations.resetLocked === "function") {
+                acquired = this.options.conversations.resetLocked(key, candidate);
+                release = acquired.release;
+                startGeneration = acquired.entry?.generation ?? 0;
               } else {
                 this.options.conversations.drop(key);
-                if (deltaConversation) {
-                  reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
-                  release();
-                  release = () => {};
-                  acquired = null;
-                }
               }
+            } else if (deltaConversation) {
+              this.options.conversations.drop(key);
+              reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
+              release({ touch: false });
+              release = () => {};
+              acquired = null;
+            } else if (typeof this.options.conversations.resetLocked === "function") {
+              acquired = this.options.conversations.resetLocked(key, candidate);
+              release = acquired.release;
+              startGeneration = acquired.entry?.generation ?? 0;
             } else {
               this.options.conversations.drop(key);
-              if (deltaConversation) {
-                reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
-                release();
-                release = () => {};
-                acquired = null;
-              }
             }
           }
         }
@@ -305,11 +368,28 @@ export class ChatUseCase {
 
     let thread;
     let finalized = false;
+    let lastBoundEntry = null;
     let abandonThread = false;
     let completedNormally = false;
     let guardSticky = false;
     let heldToolEmitted = false;
     let interrupted = false;
+    let interruptAttempted = false;
+    let interruptFailed = false;
+    let askBlocked = false;
+    const ensureInterrupted = async () => {
+      const activeJamId = thread?.id || entry?.jamId || "";
+      if (completedNormally || !activeJamId || interrupted || interruptAttempted || askBlocked)
+        return;
+      interruptAttempted = true;
+      const ok = await this.interruptWithTimeout(jwt, session.orgId, activeJamId, session.clientId);
+      if (ok) {
+        interrupted = true;
+      } else {
+        guardSticky = true;
+        interruptFailed = true;
+      }
+    };
     const finalizeThread = (keepForTool = false, keepForError = false) => {
       if (finalized)
         return;
@@ -321,7 +401,7 @@ export class ChatUseCase {
           else
             entry.dropped = true;
         }
-        release();
+        release({ touch: !keepForError });
         return;
       }
       const now = this.options.clock.now();
@@ -330,9 +410,19 @@ export class ChatUseCase {
       const errorSentCount = Math.max(0, request.messages.length - 1);
       const errorPrefixHash = hashMessages(request.messages.slice(0, errorSentCount));
       const needsProbe = keepForTool || keepForError ? true : run.toolCallDetected === true || run.needsProbe === true;
+      const interruptPending = keepForError ? interruptFailed : false;
       let boundEntry = null;
       if (reused && entry && !entry.dropped) {
-        const patch = { toolHash, modelId, needsProbe, heldTool: keepForTool, lastUsed: now };
+        const patch = {
+          toolHash,
+          modelId,
+          needsProbe,
+          heldTool: keepForTool,
+          interruptPending,
+          lastUsed: keepForError ? entry.lastUsed : now,
+        };
+        if (!keepForError)
+          patch.busyProbes = 0;
         if (keepForTool || (!keepForError && !run.reuseEntry && !run.deltaInput)) {
           patch.sentCount = sentCountNow;
           patch.prefixHash = prefixHashNow;
@@ -361,6 +451,8 @@ export class ChatUseCase {
               toolHash,
               needsProbe,
               heldTool: keepForTool,
+              interruptPending,
+              busyProbes: 0,
               lastUsed: now,
             };
             if (current && acquired && !acquired.busy && current === acquired.entry) {
@@ -372,9 +464,35 @@ export class ChatUseCase {
           }
         }
       }
+      if (boundEntry)
+        lastBoundEntry = boundEntry;
       if (!keepForError && run.responseId && this.options.conversations && boundEntry && !boundEntry.dropped)
         this.options.conversations.bindResponse(run.responseId, boundEntry);
-      release();
+      release({ touch: !keepForError });
+    };
+    const finalizeOnError = () => {
+      if (abandonThread)
+        abandonThread = false;
+      if (reused && entry && !entry.dropped) {
+        run.needsProbe = true;
+        finalizeThread(false, true);
+      } else if (thread?.id && thread.primaryMachine?.kind === "device") {
+        run.needsProbe = true;
+        finalizeThread(false, true);
+      } else if (reused) {
+        if (key)
+          this.options.conversations?.dropIfCurrent(key, entry);
+        else if (entry)
+          entry.dropped = true;
+        finalizeThread(false, true);
+      } else {
+        finalizeThread(false, true);
+      }
+    };
+    const finishWithError = async function* (error) {
+      await ensureInterrupted();
+      finalizeOnError();
+      yield { type: "error", error };
     };
     try {
     let prompt = "";
@@ -449,18 +567,34 @@ export class ChatUseCase {
         if (toolBridge)
           nativeToolGuard?.unblock(entry.jamId);
         if (isReusableThreadError(error)) {
-          if (key)
-            this.options.conversations?.dropIfCurrent(key, entry);
-          else if (entry)
-            entry.dropped = true;
-          acquired = null;
-          release = () => {};
+          if (run.reuseEntry || (run.deltaInput && run.conversation?.conversationId)) {
+            if (key)
+              this.options.conversations?.dropIfCurrent(key, entry);
+            else if (entry)
+              entry.dropped = true;
+            release({ touch: false });
+            acquired = null;
+            release = () => {};
+            reused = false;
+            entry = null;
+            if (run.reuseEntry)
+              throw new CapyError("invalid_request", "previous_response_id 对应的线程已不存在，请重发完整对话历史");
+            throw new CapyError("invalid_request", "conversation 对应的线程已不存在，请重发完整对话历史");
+          }
+          if (key && typeof this.options.conversations?.resetLocked === "function") {
+            acquired = this.options.conversations.resetLocked(key, entry);
+            release = acquired.release;
+            startGeneration = acquired.entry?.generation ?? 0;
+          } else {
+            if (key)
+              this.options.conversations?.dropIfCurrent(key, entry);
+            else if (entry)
+              entry.dropped = true;
+            acquired = null;
+            release = () => {};
+          }
           reused = false;
           entry = null;
-          if (run.reuseEntry)
-            throw new CapyError("invalid_request", "previous_response_id 对应的线程已不存在，请重发完整对话历史");
-          if (run.deltaInput && run.conversation?.conversationId)
-            throw new CapyError("invalid_request", "conversation 对应的线程已不存在，请重发完整对话历史");
           prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
         } else {
           throw error;
@@ -526,16 +660,23 @@ export class ChatUseCase {
     }
     run.onThread?.(thread);
     if (run.signal?.aborted) {
+      interruptAttempted = true;
       try {
         await this.options.app.interruptJam(jwt, session.orgId, thread.id, undefined, session.clientId);
-      } catch {}
+        interrupted = true;
+      } catch {
+        guardSticky = true;
+        interruptFailed = true;
+      }
       throw new DOMException("Aborted", "AbortError");
     }
     let detailPromise = null;
     if (!reused) {
       const createBlocked = askError(thread);
-      if (createBlocked)
+      if (createBlocked) {
+        askBlocked = true;
         throw createBlocked;
+      }
       if (thread.ask === undefined) {
         detailPromise = this.options.app.getJam(jwt, session.orgId, thread.id, run.signal, session.clientId)
           .catch((error) => {
@@ -550,19 +691,27 @@ export class ChatUseCase {
     let realtimeFirst = null;
     let toolBridgeSession = null;
     if (toolBridgeActive && realtime) {
+      if (continuation) {
+        const matchedIds = new Set(matchedToolResults.map((message) => message.toolCallId));
+        for (const pending of toolBridgeHub.pendingFor(thread.id)) {
+          if (!matchedIds.has(pending.callId))
+            toolBridgeHub.fail(thread.id, pending.callId, "这个调用没有被调用方执行，请重新发起。");
+        }
+        toolBridgeHub.clearPendingEvents?.(thread.id);
+      }
       toolBridgeSession = toolBridgeHub.sessionFor(thread.id, {
         realtime,
         token: jwt,
         refreshToken: () => this.sessionJwt(session, run.signal),
+        accountKey: account,
       });
       if (continuation) {
-        await toolBridgeSession.waitSubscribed();
+        await toolBridgeSession.waitSubscribed(5000, run.signal);
         const newUserText = deltaMessages
           .filter((message) => message.role === "user")
           .map((message) => textOfContent(message.content).trim())
           .filter(Boolean)
           .join("\n\n");
-        const settled = new Set();
         matchedToolResults.forEach((message, index) => {
           const content = textOfContent(message.content);
           const suffix = index === matchedToolResults.length - 1 && newUserText
@@ -572,18 +721,14 @@ export class ChatUseCase {
             content: `${content}${suffix}`,
             isError: message.isError === true,
           });
-          settled.add(message.toolCallId);
         });
-        for (const pending of toolBridgeHub.pendingFor(thread.id)) {
-          if (!settled.has(pending.callId))
-            toolBridgeHub.fail(thread.id, pending.callId, "这个调用没有被调用方执行，请重新发起。");
-        }
       }
     } else if (realtime) {
       realtimeIterator = realtime.stream({
         token: jwt,
         refreshToken: () => this.sessionJwt(session, run.signal),
         jamId: thread.id,
+        accountKey: account,
         signal: run.signal
       })[Symbol.asyncIterator]();
       realtimeFirst = realtimeIterator.next();
@@ -604,6 +749,7 @@ export class ChatUseCase {
       }
       const blocked = askError(detail);
       if (blocked) {
+        askBlocked = true;
         await realtimeIterator?.return?.();
         if (toolBridgeSession) {
           toolBridgeHub.closeSession(thread.id);
@@ -621,16 +767,12 @@ export class ChatUseCase {
         let nativeToolSeen = false;
         let nativeToolCount = 0;
         const interruptThread = async () => {
-          try {
-            const interruptSignal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-              ? AbortSignal.timeout(5000)
-              : undefined;
-            await this.options.app.interruptJam(jwt, session.orgId, thread.id, interruptSignal, session.clientId);
+          const ok = await this.interruptWithTimeout(jwt, session.orgId, thread.id, session.clientId);
+          if (ok)
             interrupted = true;
-            return true;
-          } catch {
-            return false;
-          }
+          else
+            interruptFailed = true;
+          return ok;
         };
         const promoteReasoning = () => {
           if (nativeToolSeen || emittedText || !reasoningText)
@@ -660,6 +802,16 @@ export class ChatUseCase {
           finalizeThread(true);
           yield { type: "tool", calls };
         };
+        let onToolBridgeAbort = null;
+        if (toolBridgeSession && run.signal) {
+          onToolBridgeAbort = () => {
+            toolBridgeSession.fail(new DOMException("Aborted", "AbortError"));
+          };
+          if (run.signal.aborted)
+            onToolBridgeAbort();
+          else
+            run.signal.addEventListener("abort", onToolBridgeAbort, { once: true });
+        }
         try {
           const events = toolBridgeSession
             ? toolBridgeSession.queue
@@ -707,7 +859,7 @@ export class ChatUseCase {
                 abandonThread = false;
                 if (!await interruptThread())
                   guardSticky = true;
-                yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
+                yield* finishWithError(new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`));
                 return;
               }
               continue;
@@ -721,7 +873,7 @@ export class ChatUseCase {
                   if (nativeToolCount > NATIVE_TOOL_LIMIT) {
                     if (!await interruptThread())
                       guardSticky = true;
-                    yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
+                    yield* finishWithError(new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`));
                     return;
                   }
                   continue;
@@ -748,7 +900,7 @@ export class ChatUseCase {
                 abandonThread = false;
                 if (!await interruptThread())
                   guardSticky = true;
-                yield { type: "error", error: new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`) };
+                yield* finishWithError(new CapyError("upstream_unavailable", `模型连续调用 Capy 内置工具（${event.name}），已中止线程；请重试`));
                 return;
               }
               continue;
@@ -781,7 +933,7 @@ export class ChatUseCase {
                 return;
               }
               if (nativeToolSeen && !emittedText) {
-                yield { type: "error", error: new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文") };
+                yield* finishWithError(new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文"));
                 return;
               }
               completedNormally = true;
@@ -796,10 +948,7 @@ export class ChatUseCase {
                 yield* finishWithReasoning(true);
                 return;
               }
-              yield {
-                type: "error",
-                error: failure ?? new CapyError("upstream_error", "Capy 线程失败，但没有返回错误详情")
-              };
+              yield* finishWithError(failure ?? new CapyError("upstream_error", "Capy 线程失败，但没有返回错误详情"));
               return;
             }
             if (event.type === "error") {
@@ -810,7 +959,7 @@ export class ChatUseCase {
               }
               if (isAccountSuspended(event.error))
                 this.options.device.noteSuspended?.(session);
-              yield event;
+              yield* finishWithError(event.error);
               return;
             }
             yield event;
@@ -822,7 +971,7 @@ export class ChatUseCase {
               return;
             }
             if (nativeToolSeen && !emittedText) {
-              yield { type: "error", error: new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文") };
+              yield* finishWithError(new CapyError("upstream_unavailable", "模型只调用了 Capy 内置工具，没有返回客户端工具调用或正文"));
               return;
             }
             completedNormally = true;
@@ -831,7 +980,7 @@ export class ChatUseCase {
             return;
           }
           if (reused) {
-            yield { type: "error", error: new CapyError("upstream_unavailable", "实时流在完成前中断") };
+            yield* finishWithError(new CapyError("upstream_unavailable", "实时流在完成前中断"));
             return;
           }
         } catch (error) {
@@ -845,23 +994,20 @@ export class ChatUseCase {
           if (emitted) {
             if (isAccountSuspended(error))
               this.options.device.noteSuspended?.(session);
-            yield {
-              type: "error",
-              error: error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error })
-            };
+            yield* finishWithError(error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error }));
             return;
           }
           if (reused) {
-            yield {
-              type: "error",
-              error: error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error })
-            };
+            yield* finishWithError(error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error }));
             return;
           }
+        } finally {
+          if (onToolBridgeAbort && run.signal)
+            run.signal.removeEventListener("abort", onToolBridgeAbort);
         }
       }
       if (reused) {
-        yield { type: "error", error: new CapyError("upstream_unavailable", "复用线程需要实时流") };
+        yield* finishWithError(new CapyError("upstream_unavailable", "复用线程需要实时流"));
         return;
       }
       const normalizer = new PublicSseNormalizer;
@@ -874,7 +1020,7 @@ export class ChatUseCase {
       if (!normalizer.text && !normalizer.hasError) {
         const failure = await this.jamFailure(jwt, session.orgId, thread.id, run.signal, session.clientId);
         if (failure) {
-          yield { type: "error", error: failure };
+          yield* finishWithError(failure);
           return;
         }
       }
@@ -883,56 +1029,30 @@ export class ChatUseCase {
         if (event.type === "done") {
           completedNormally = true;
           finalizeThread();
+        } else if (event.type === "error") {
+          await ensureInterrupted();
+          finalizeOnError();
         }
         yield event;
       }
     } catch (error) {
       if (error instanceof CapyError) {
-        yield { type: "error", error };
+        yield* finishWithError(error);
         return;
       }
       if (isAbort(error))
         throw error;
-      yield {
-        type: "error",
-        error: new CapyError("upstream_unavailable", errorMessage(error), { cause: error })
-      };
+      yield* finishWithError(new CapyError("upstream_unavailable", errorMessage(error), { cause: error }));
     } finally {
       const activeJamId = thread?.id || entry?.jamId || "";
+      if (!completedNormally)
+        await ensureInterrupted();
       if (completedNormally || run.toolCallDetected) {
         finalizeThread();
-      } else if (abandonThread) {
-        abandonThread = false;
-        if (reused && entry && !entry.dropped) {
-          run.needsProbe = true;
-          finalizeThread(false, true);
-        } else if (thread?.id && thread.primaryMachine?.kind === "device") {
-          run.needsProbe = true;
-          finalizeThread(false, true);
-        } else {
-          finalizeThread();
-        }
-      } else if (reused && entry && !entry.dropped) {
-        run.needsProbe = true;
-        finalizeThread(false, true);
-      } else if (thread?.id && thread.primaryMachine?.kind === "device") {
-        run.needsProbe = true;
-        finalizeThread(false, true);
-      } else if (reused) {
-        if (key)
-          this.options.conversations?.dropIfCurrent(key, entry);
-        else if (entry)
-          entry.dropped = true;
+      } else {
+        finalizeOnError();
       }
-      release();
-      if (!completedNormally && activeJamId && !interrupted) {
-        try {
-          const interruptSignal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(5000) : undefined;
-          await this.options.app.interruptJam(jwt, session.orgId, activeJamId, interruptSignal, session.clientId);
-        } catch {
-          guardSticky = true;
-        }
-      }
+      release({ touch: completedNormally });
       if (toolBridgeActive) {
         if (toolBridgeSession && activeJamId)
           toolBridgeHub.closeSession(activeJamId);
@@ -946,14 +1066,10 @@ export class ChatUseCase {
       }
     }
     } catch (error) {
+      if (!completedNormally)
+        await ensureInterrupted();
       if (!completedNormally && !run.toolCallDetected && !abandonThread) {
-        if (reused && entry && !entry.dropped) {
-          run.needsProbe = true;
-          finalizeThread(false, true);
-        } else if (thread?.id && thread.primaryMachine?.kind === "device") {
-          run.needsProbe = true;
-          finalizeThread(false, true);
-        }
+        finalizeOnError();
       }
       if (thread?.id && !heldToolEmitted) {
         if (toolBridgeActive) {
@@ -963,28 +1079,46 @@ export class ChatUseCase {
         if (!guardSticky)
           nativeToolGuard?.unblock(thread.id);
       }
-      release();
+      release({ touch: false });
       throw error;
     }
   }
-  async threadState(jwt, orgId, jamId, signal, clientId = "") {
-    for (let attempt = 0; attempt < 10; attempt += 1) {
+  async threadState(jwt, orgId, jamId, signal, clientId = "", maxAttempts = 10) {
+    const limit = Math.max(1, Number(maxAttempts) || 10);
+    let emptyCount = 0;
+    let lastProbeError = false;
+    for (let attempt = 0; attempt < limit; attempt += 1) {
       if (signal?.aborted)
         return "aborted";
       let detail = null;
+      lastProbeError = false;
       try {
         detail = await this.options.app.getJam(jwt, orgId, jamId, signal, clientId);
       } catch (error) {
+        if (isAbort(error) || signal?.aborted)
+          return "aborted";
         if (error instanceof CapyError && (error.status === 404 || error.status === 410 || error.detail === "missing" || /NotFound|missing/iu.test(String(error.detail ?? ""))))
           return "missing";
-        if (attempt < 9) {
+        if (error instanceof CapyError && error.detail === "empty") {
+          emptyCount += 1;
+          if (emptyCount >= 2 || attempt >= limit - 1)
+            return "missing";
           await new Promise((resolve) => setTimeout(resolve, 200));
           continue;
         }
-        return "busy";
+        if (isAccountSuspended(error) || isAuthError(error) || (error instanceof CapyError && (error.status === 403 || error.status === 429)))
+          throw error;
+        lastProbeError = true;
+        if (attempt < limit - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          continue;
+        }
+        return "probe_error";
       }
       if (!detail)
         return "missing";
+      if (detail.ask?.kind === "credits")
+        throw askError(detail);
       const status = String(detail.status ?? "").toLowerCase();
       const runStatus = String(detail.runStatus ?? "").toLowerCase();
       if (status === "failed" || runStatus === "failed")
@@ -994,10 +1128,10 @@ export class ChatUseCase {
       const idle = (value) => value === "idle" || value === "done";
       if ((idle(status) || idle(runStatus)) && status !== "working" && status !== "running" && runStatus !== "running" && runStatus !== "working")
         return "idle";
-      if (attempt < 9)
+      if (attempt < limit - 1)
         await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    return "busy";
+    return lastProbeError ? "probe_error" : "busy";
   }
   async waitForIdle(jwt, orgId, jamId, signal, clientId = "") {
     for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -1052,11 +1186,8 @@ export class ChatUseCase {
         return hit.jwt;
       this.jwtCache.delete(key);
     }
-    const inflight = this.jwtInflight.get(key);
-    if (inflight)
-      return await inflight;
-    const task = (async () => {
-      const jwt = await this.options.app.sessionJwt(session.clerk, signal);
+    return await this.jwtInflight.run(key, async (sharedSignal) => {
+      const jwt = await this.options.app.sessionJwt(session.clerk, sharedSignal);
       while (this.jwtCache.size >= MAX_JWT_ENTRIES) {
         const oldest = this.jwtCache.keys().next().value;
         if (oldest === undefined)
@@ -1065,15 +1196,15 @@ export class ChatUseCase {
       }
       this.jwtCache.set(key, { jwt, expiresAt: this.options.clock.now() + JWT_TTL_MS });
       return jwt;
-    })();
-    this.jwtInflight.set(key, task);
-    try {
-      return await task;
-    } finally {
-      if (this.jwtInflight.get(key) === task)
-        this.jwtInflight.delete(key);
-    }
+    }, signal);
   }
+}
+function probeUnavailableMessage(state) {
+  if (state === "waiting")
+    return "会话正在等待人工处理，请稍后重试";
+  if (state === "probe_error")
+    return "无法确认会话状态，请稍后重试";
+  return "会话正在处理中，请稍后重试";
 }
 function targetKeyOf(target) {
   if (!target)

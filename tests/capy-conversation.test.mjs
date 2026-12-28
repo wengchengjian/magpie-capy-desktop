@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ChatUseCase } from "../src/capy/application/chat.mjs";
+import { DeviceUseCase } from "../src/capy/application/device.mjs";
+import { NativeToolGuard } from "../src/capy/application/native-tool-guard.mjs";
 import {
   ConversationRegistry,
   conversationKeyOf,
@@ -8,10 +10,13 @@ import {
   hashMessages,
   lastUserText,
 } from "../src/capy/application/conversation.mjs";
-import { sniffToolPrefix } from "../src/capy/application/tool-sniff.mjs";
+import { sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "../src/capy/application/tool-sniff.mjs";
+import { ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs";
 import { PromptToolBridge } from "../src/capy/application/tools.mjs";
 import { buildDeltaPrompt } from "../src/capy/domain/chat.mjs";
-import { CapyError } from "../src/capy/domain/errors.mjs";
+import { accountSuspendedError, CapyError } from "../src/capy/domain/errors.mjs";
+import { encodeChatStream } from "../src/capy/protocol/openai.mjs";
+import { encodeResponsesStream } from "../src/capy/protocol/responses.mjs";
 
 const session = {
   accountId: "tester",
@@ -31,7 +36,7 @@ function makeIds() {
   };
 }
 
-function makeChat({ app, realtime, conversations, clock = { now: () => 1_700_000_000_000 } }) {
+function makeChat({ app, realtime, conversations, toolBridge, clock = { now: () => 1_700_000_000_000 } }) {
   const publicApi = {
     calls: 0,
     async* streamThread() {
@@ -41,8 +46,10 @@ function makeChat({ app, realtime, conversations, clock = { now: () => 1_700_000
     },
   };
   const device = {
+    suspended: 0,
     async ensure() { return { id: "device_1" } },
     async owns() { return true },
+    noteSuspended() { this.suspended += 1 },
   };
   const chat = new ChatUseCase({
     app,
@@ -52,11 +59,12 @@ function makeChat({ app, realtime, conversations, clock = { now: () => 1_700_000
     clock,
     tools: new PromptToolBridge(),
     toolsEnabled: true,
+    toolBridge,
     realtime,
     conversations,
     reuseEnabled: true,
   });
-  return { chat, publicApi };
+  return { chat, publicApi, device };
 }
 
 function makeApp({ createId = "jam_1", sendError } = {}) {
@@ -1106,4 +1114,537 @@ test("ChatUseCase：原生工具后流报错保留映射，重试复用同一线
   assert.equal(calls.create.length, 1);
   assert.equal(calls.send.length, 1);
   assert.equal(calls.send[0].jamId, "jam_1");
+});
+
+test("ChatUseCase + encodeChatStream：流式报错结束后必须关闭迭代器、释放 busy 锁并中断线程，重试不再卡死 503", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  let attempts = 0;
+  const realtime = {
+    async* stream() {
+      attempts += 1;
+      if (attempts === 1) {
+        yield { type: "error", error: new CapyError("upstream_error", "model failed") };
+        return;
+      }
+      yield { type: "delta", text: "recovered" };
+      yield { type: "done" };
+    },
+  };
+  const { chat } = makeChat({ app, realtime, conversations });
+  const messages = [{ role: "user", content: "hi" }];
+  const meta = { id: "chatcmpl-1", model: "m", created: 1 };
+  let finished = 0;
+  const firstStream = encodeChatStream(
+    sanitizeMessageUserStream(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { sessionId: "s1" } })),
+    meta,
+    undefined,
+    undefined,
+    () => { finished += 1; },
+  );
+  const firstBody = await firstStream.text();
+  assert.match(firstBody, /model failed/u);
+  assert.equal(finished, 1);
+  assert.equal(calls.interrupt.length, 1);
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s1" },
+    messages: [],
+  });
+  const kept = conversations.get(key);
+  assert.ok(kept);
+  assert.equal(kept.busy, false);
+  assert.equal(kept.needsProbe, true);
+
+  app.getJam = async () => ({ id: "jam_1", status: "idle", runStatus: "failed" });
+  const retryStream = encodeChatStream(
+    sanitizeMessageUserStream(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { sessionId: "s1" } })),
+    meta,
+  );
+  const retryBody = await retryStream.text();
+  assert.match(retryBody, /recovered/u);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.equal(conversations.get(key).busy, false);
+});
+
+test("ChatUseCase + encodeResponsesStream：流式报错后释放 busy 锁并允许同会话重试", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  let attempts = 0;
+  const realtime = {
+    async* stream() {
+      attempts += 1;
+      if (attempts === 1) {
+        yield { type: "error", error: new CapyError("upstream_error", "responses boom") };
+        return;
+      }
+      yield { type: "delta", text: "ok-resp" };
+      yield { type: "done" };
+    },
+  };
+  const { chat } = makeChat({ app, realtime, conversations });
+  const messages = [{ role: "user", content: "hi" }];
+  const meta = { id: "resp_1", model: "m", created: 1 };
+  let finished = 0;
+  const firstStream = encodeResponsesStream(
+    sanitizeMessageUserStream(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { conversationId: "conv_err" }, deltaInput: true })),
+    meta,
+    undefined,
+    undefined,
+    () => { finished += 1; },
+  );
+  const firstBody = await firstStream.text();
+  assert.match(firstBody, /responses boom/u);
+  assert.equal(finished, 1);
+  assert.equal(calls.interrupt.length, 1);
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { conversationId: "conv_err" },
+    messages: [],
+  });
+  assert.equal(conversations.get(key).busy, false);
+
+  app.getJam = async () => ({ id: "jam_1", status: "idle", runStatus: "failed" });
+  const retryStream = encodeResponsesStream(
+    sanitizeMessageUserStream(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { conversationId: "conv_err" }, deltaInput: true })),
+    { id: "resp_2", model: "m", created: 2 },
+  );
+  const retryBody = await retryStream.text();
+  assert.match(retryBody, /ok-resp/u);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+});
+
+test("ChatUseCase + encodeChatStream + sniffToolStream：流式 JSON 工具调用结束后释放 busy 锁并可续轮", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  let attempts = 0;
+  const realtime = {
+    async* stream() {
+      attempts += 1;
+      if (attempts === 1) {
+        yield { type: "delta", text: JSON.stringify({ tool_calls: [{ name: "weather", arguments: { city: "x" } }] }) };
+        await new Promise(() => {});
+      }
+      yield { type: "delta", text: "晴天" };
+      yield { type: "done" };
+    },
+  };
+  const { chat } = makeChat({ app, realtime, conversations });
+  const tools = [{ type: "function", function: { name: "weather", parameters: { type: "object" } } }];
+  const run = { modelId: "m", conversation: { sessionId: "s_tool" } };
+  const firstEvents = sniffToolStream(
+    sanitizeMessageUserStream(chat.stream(session, { model: "m", messages: [{ role: "user", content: "weather?" }], tools }, run)),
+    ["weather"],
+    undefined,
+    () => { run.toolCallDetected = true; },
+  );
+  const firstBody = await encodeChatStream(firstEvents, { id: "chatcmpl-tool", model: "m", created: 1 }).text();
+  assert.match(firstBody, /"finish_reason":"tool_calls"/u);
+  assert.equal(calls.interrupt.length, 1);
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s_tool" },
+    messages: [],
+  });
+  assert.equal(conversations.get(key).busy, false);
+
+  app.getJam = async () => ({ id: "jam_1", status: "idle", runStatus: "idle" });
+  const secondBody = await encodeChatStream(
+    sanitizeMessageUserStream(chat.stream(session, {
+      model: "m",
+      messages: [
+        { role: "user", content: "weather?" },
+        { role: "assistant", content: "", toolCalls: [{ id: "call_1", name: "weather", arguments: "{\"city\":\"x\"}" }] },
+        { role: "tool", toolCallId: "call_1", name: "weather", content: "晴" },
+      ],
+      tools,
+    }, { modelId: "m", conversation: { sessionId: "s_tool" } })),
+    { id: "chatcmpl-tool-2", model: "m", created: 2 },
+  ).text();
+  assert.match(secondBody, /晴天/u);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+});
+
+test("ConversationRegistry：release 幂等，旧请求二次调用不会误解新请求的 busy 锁", async () => {
+  const registry = new ConversationRegistry({ now: () => 1_000 });
+  const first = await registry.acquire("k");
+  registry.bindIfCurrent("k", first.entry, { jamId: "jam_1", accountKey: "u@o", orgId: "o" });
+  first.release();
+  const second = await registry.acquire("k", { waitMs: 0 });
+  assert.equal(second.busy, false);
+  assert.equal(second.entry.busy, true);
+  first.release();
+  assert.equal(second.entry.busy, true);
+  second.release();
+  assert.equal(second.entry.busy, false);
+});
+
+test("ChatUseCase：threadState 遇到 401/403 暂停/429/额度不足时透出真实错误并释放 busy 锁", async () => {
+  const cases = [
+    {
+      name: "401 session_expired",
+      getJam: async () => { throw new CapyError("session_expired", "登录已失效", { status: 401 }); },
+      expectedKind: "session_expired",
+      expectedStatus: 401,
+    },
+    {
+      name: "403 AccountSuspended",
+      getJam: async () => { throw accountSuspendedError(); },
+      expectedKind: "upstream_error",
+      expectedStatus: 403,
+      expectSuspended: true,
+    },
+    {
+      name: "429 rate_limited",
+      getJam: async () => { throw new CapyError("rate_limited", "限流", { status: 429 }); },
+      expectedKind: "rate_limited",
+      expectedStatus: 429,
+    },
+    {
+      name: "402 ask credits",
+      getJam: async () => ({ id: "jam_1", status: "waiting", ask: { kind: "credits", text: "额度不足" } }),
+      expectedKind: "insufficient_quota",
+      expectedStatus: 402,
+    },
+  ];
+  for (const item of cases) {
+    const { app } = makeApp();
+    const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+    const { chat, device } = makeChat({ app, realtime: makeRealtime(), conversations });
+    await collect(chat.stream(session, {
+      model: "m",
+      messages: [{ role: "user", content: "hi" }],
+    }, { modelId: "m", conversation: { sessionId: "s_probe" } }));
+    const key = conversationKeyOf({
+      accountKey: "user_1@org_1",
+      orgId: "org_1",
+      modelId: "m",
+      targetKey: "",
+      conversation: { sessionId: "s_probe" },
+      messages: [],
+    });
+    conversations.get(key).needsProbe = true;
+    app.getJam = item.getJam;
+    await assert.rejects(() => collect(chat.stream(session, {
+      model: "m",
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "again" },
+      ],
+    }, { modelId: "m", conversation: { sessionId: "s_probe" } })), (error) => {
+      assert.equal(error.kind, item.expectedKind, item.name);
+      assert.equal(error.status, item.expectedStatus, item.name);
+      return true;
+    });
+    assert.equal(conversations.get(key).busy, false, `${item.name} should release busy`);
+    if (item.expectSuspended)
+      assert.equal(device.suspended, 1);
+  }
+});
+
+test("ChatUseCase：上次 interruptJam 失败时，下一次重试在探测前补发一次 interruptJam 并恢复复用", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  let attempts = 0;
+  const realtime = {
+    async* stream() {
+      attempts += 1;
+      if (attempts === 1) {
+        yield { type: "error", error: new CapyError("upstream_error", "first failed") };
+        return;
+      }
+      yield { type: "delta", text: "recovered" };
+      yield { type: "done" };
+    },
+  };
+  let interruptAttempts = 0;
+  app.interruptJam = async (jwt, orgId, jamId, signal, clientId) => {
+    interruptAttempts += 1;
+    calls.interrupt.push({ jamId, clientId });
+    if (interruptAttempts === 1)
+      throw new Error("network blip");
+  };
+  app.getJam = async () => ({
+    id: "jam_1",
+    status: interruptAttempts >= 2 ? "idle" : "working",
+    runStatus: interruptAttempts >= 2 ? "idle" : "working",
+  });
+  const { chat } = makeChat({ app, realtime, conversations });
+  const messages = [{ role: "user", content: "hi" }];
+  const first = await collect(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { sessionId: "s_int" } }));
+  assert.equal(first[0].type, "error");
+  assert.equal(calls.interrupt.length, 1);
+
+  const retry = await collect(chat.stream(session, { model: "m", messages }, { modelId: "m", conversation: { sessionId: "s_int" } }));
+  assert.deepEqual(retry, [{ type: "delta", text: "recovered" }, { type: "done" }]);
+  assert.equal(calls.interrupt.length, 2);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+});
+
+test("ChatUseCase：toolBridgeActive 时 run.signal 中止会立即退出并释放 busy 锁", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const toolBridge = new ToolBridgeHub({ batchMs: 10, waitMs: 5000 });
+  const realtime = {
+    async* stream({ signal }) {
+      await new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    },
+  };
+  const { chat } = makeChat({ app, realtime, conversations, toolBridge });
+  const controller = new AbortController();
+  const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object" } } }];
+  const running = collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "run" }],
+    tools,
+  }, { modelId: "m", signal: controller.signal, conversation: { sessionId: "s_abort" } }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  controller.abort();
+  await assert.rejects(() => running, (error) => error instanceof DOMException && error.name === "AbortError");
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s_abort" },
+    messages: [],
+  });
+  assert.equal(conversations.get(key).busy, false);
+  assert.equal(calls.interrupt.length, 1);
+  assert.equal(toolBridge.sessionOf("jam_1"), null);
+});
+
+test("ChatUseCase：threadState 将 empty 视为 missing 轮换线程，5xx 报 probe_error 且不刷新 lastUsed", async () => {
+  let now = 1_700_000_000_000;
+  const clock = { now: () => now };
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => now });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations, clock });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s_empty" } }));
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s_empty" },
+    messages: [],
+  });
+  const entry = conversations.get(key);
+  entry.needsProbe = true;
+  const originalLastUsed = entry.lastUsed;
+
+  now += 50_000;
+  app.getJam = async () => { throw new CapyError("upstream_unavailable", "502 boom", { status: 502 }); };
+  await assert.rejects(() => collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "next" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s_empty" } })), (error) => {
+    assert.equal(error.status, 503);
+    assert.match(error.message, /无法确认会话状态/u);
+    return true;
+  });
+  assert.equal(entry.busy, false);
+  assert.equal(entry.lastUsed, originalLastUsed);
+
+  app.getJam = async () => { throw new CapyError("upstream_error", "empty", { status: 502, detail: "empty" }); };
+  const rotated = await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "next" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s_empty" } }));
+  assert.deepEqual(rotated, [{ type: "delta", text: "ok" }, { type: "done" }]);
+  assert.equal(calls.create.length, 2);
+  assert.equal(conversations.get(key).jamId, "jam_1_2");
+});
+
+test("ChatUseCase：服务端持续 busy 达上限后自动轮换新线程，不再 30 分钟持续 503", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s_stuck" } }));
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s_stuck" },
+    messages: [],
+  });
+  conversations.get(key).needsProbe = true;
+  chat.threadState = async () => "busy";
+  const followUp = [
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: "retry" },
+  ];
+  for (let i = 0; i < 2; i += 1) {
+    await assert.rejects(() => collect(chat.stream(session, { model: "m", messages: followUp }, { modelId: "m", conversation: { sessionId: "s_stuck" } })), (e) => e.status === 503);
+  }
+  assert.equal(calls.create.length, 1);
+  assert.ok(calls.interrupt.length >= 2);
+
+  const third = await collect(chat.stream(session, { model: "m", messages: followUp }, { modelId: "m", conversation: { sessionId: "s_stuck" } }));
+  assert.deepEqual(third, [{ type: "delta", text: "ok" }, { type: "done" }]);
+  assert.equal(calls.create.length, 2);
+  assert.equal(conversations.get(key).jamId, "jam_1_2");
+});
+
+test("ChatUseCase：流启动前 detailPromise 失败仍调用 interruptJam，且流报错时先中断再释放 busy 锁", async () => {
+  const order = [];
+  const { app } = makeApp();
+  app.createJam = async () => ({ id: "jam_pre", primaryMachine: { kind: "device" } });
+  app.getJam = async () => { throw new CapyError("upstream_unavailable", "detail failed"); };
+  app.interruptJam = async () => { order.push("interrupt"); };
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await assert.rejects(() => collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s_pre" } })), /detail failed/u);
+  assert.deepEqual(order, ["interrupt"]);
+
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s_order" },
+    messages: [],
+  });
+  let busyDuringInterrupt = null;
+  const { app: app2 } = makeApp();
+  app2.interruptJam = async () => {
+    busyDuringInterrupt = conversations.get(key)?.busy;
+  };
+  const errRealtime = {
+    async* stream() {
+      yield { type: "error", error: new CapyError("upstream_error", "boom") };
+    },
+  };
+  const { chat: chat2 } = makeChat({ app: app2, realtime: errRealtime, conversations });
+  await collect(chat2.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }] }, { modelId: "m", conversation: { sessionId: "s_order" } }));
+  assert.equal(busyDuringInterrupt, true);
+  assert.equal(conversations.get(key).busy, false);
+});
+
+test("ChatUseCase：resetLocked 在探测 missing 重建线程期间保持 key 互斥", async () => {
+  const { app } = makeApp();
+  let releaseCreate;
+  let createCalls = 0;
+  app.createJam = async () => {
+    createCalls += 1;
+    if (createCalls === 2) {
+      await new Promise((resolve) => { releaseCreate = resolve; });
+      return { id: "jam_new", primaryMachine: { kind: "device" }, ask: null };
+    }
+    return { id: "jam_1", primaryMachine: { kind: "device" }, ask: null };
+  };
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations });
+  await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "hi" }] }, { modelId: "m", conversation: { sessionId: "s_lock" } }));
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s_lock" },
+    messages: [],
+  });
+  conversations.get(key).needsProbe = true;
+  app.getJam = async () => { throw new CapyError("upstream_error", "missing", { status: 502, detail: "missing" }); };
+  const firstRebuild = collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "ok" }, { role: "user", content: "2" }],
+  }, { modelId: "m", conversation: { sessionId: "s_lock" } }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const concurrent = await conversations.acquire(key, { waitMs: 0 });
+  assert.equal(concurrent.busy, true);
+  releaseCreate();
+  await firstRebuild;
+  assert.equal(conversations.get(key).jamId, "jam_new");
+  assert.equal(conversations.get(key).busy, false);
+});
+
+test("SharedInflight：DeviceUseCase.ensure 与 ChatUseCase.sessionJwt 隔离不同调用方的 AbortSignal", async () => {
+  let sharedAborted = false;
+  let resolveEnsure;
+  const runtime = {
+    ensure(_session, signal) {
+      signal?.addEventListener("abort", () => { sharedAborted = true; }, { once: true });
+      return new Promise((resolve) => { resolveEnsure = resolve; });
+    },
+    peek() { return { connected: false }; },
+    close() {},
+  };
+  const device = new DeviceUseCase(runtime);
+  const ctrlA = new AbortController();
+  const ctrlB = new AbortController();
+  const callA = device.ensure(session, ctrlA.signal);
+  const callB = device.ensure(session, ctrlB.signal);
+  ctrlA.abort();
+  await assert.rejects(() => callA, (e) => e instanceof DOMException && e.name === "AbortError");
+  assert.equal(sharedAborted, false);
+  resolveEnsure({ id: "device_1", connected: true });
+  assert.deepEqual(await callB, { id: "device_1", connected: true });
+
+  let jwtAborted = false;
+  let resolveJwt;
+  const { app } = makeApp();
+  app.sessionJwt = (_clerk, signal) => {
+    signal?.addEventListener("abort", () => { jwtAborted = true; }, { once: true });
+    return new Promise((resolve) => { resolveJwt = resolve; });
+  };
+  const { chat } = makeChat({ app, realtime: makeRealtime(), conversations: new ConversationRegistry() });
+  const jA = new AbortController();
+  const jB = new AbortController();
+  const pA = chat.sessionJwt(session, jA.signal);
+  const pB = chat.sessionJwt(session, jB.signal);
+  jA.abort();
+  await assert.rejects(() => pA, (e) => e instanceof DOMException && e.name === "AbortError");
+  assert.equal(jwtAborted, false);
+  resolveJwt("fresh-jwt");
+  assert.equal(await pB, "fresh-jwt");
+});
+
+test("NativeToolGuard：支持 TTL 过期与容量上限淘汰，不无界增长", () => {
+  let now = 1_000;
+  const guard = new NativeToolGuard({ ttlMs: 5_000, max: 2, now: () => now });
+  guard.block("jam_1", "r1");
+  guard.block("jam_2", "r2");
+  guard.block("jam_3", "r3");
+  assert.equal(guard.isBlocked("jam_1"), false);
+  assert.equal(guard.reasonOf("jam_2"), "r2");
+  assert.equal(guard.reasonOf("jam_3"), "r3");
+  now += 6_000;
+  assert.equal(guard.isBlocked("jam_2"), false);
+  assert.equal(guard.reasonOf("jam_3"), "");
 });

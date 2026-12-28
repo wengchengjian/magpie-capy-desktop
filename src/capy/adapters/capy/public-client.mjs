@@ -110,7 +110,7 @@ export class CapyPublicClient {
       const reader = body.getReader();
       try {
         for (;; ) {
-          const { done, value } = await readWithIdleDeadline(reader.read(), idleMs);
+          const { done, value } = await readWithIdleDeadline(reader.read(), idleMs, signal);
           if (done)
             return;
           if (value)
@@ -219,17 +219,31 @@ export class CapyPublicClient {
 function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
-async function readWithIdleDeadline(promise, idleMs) {
+async function readWithIdleDeadline(promise, idleMs, signal) {
+  promise.catch(() => {});
+  if (signal?.aborted)
+    throw new DOMException("Aborted", "AbortError");
   let timer;
+  let onAbort;
   try {
-    return await Promise.race([
+    const racers = [
       promise,
       new Promise((_resolve, reject) => {
         timer = setTimeout(() => reject(new CapyError("upstream_timeout", `Capy 流超过 ${Math.round(idleMs / 1000)}s 没有数据，已断开`)), Math.max(1, idleMs));
+        timer.unref?.();
       })
-    ]);
+    ];
+    if (signal) {
+      racers.push(new Promise((_resolve, reject) => {
+        onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }));
+    }
+    return await Promise.race(racers);
   } finally {
     if (timer !== undefined)
       clearTimeout(timer);
+    if (onAbort && signal)
+      signal.removeEventListener("abort", onAbort);
   }
 }

@@ -266,3 +266,54 @@ test("/responses：未知 previous_response_id 返回 400 invalid_request", asyn
     assert.match(body.error.message, /previous_response_id/u);
   });
 });
+
+test("/chat/completions：流式返回后中止 signal 仍触发 interruptJam", async () => {
+  const calls = [];
+  let interruptResolve;
+  const interrupted = new Promise((resolve) => { interruptResolve = resolve; });
+  const fetchImpl = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push({ url, init });
+    if (url.includes("/v1/client/sessions/") && url.includes("/tokens"))
+      return jsonResponse({ jwt: fakeJwt() });
+    if (url.includes("/api/v1/models"))
+      return jsonResponse({ error: "offline" }, 500);
+    if (url.includes("/app/orgs/org_1/jams/jam_1/interrupt")) {
+      interruptResolve?.();
+      return jsonResponse({});
+    }
+    if (url.includes("/app/orgs/org_1/jams") && String(init.method ?? "").toUpperCase() === "POST")
+      return jsonResponse({ id: "jam_1", primaryMachine: { kind: "device" }, ask: null });
+    if (url.includes("/api/v1/threads/jam_1/stream")) {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("event: assistant\ndata: {\"callId\":\"c1\",\"text\":\"hi\"}\n\n"));
+        },
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    if (url.includes("capy.ai/download"))
+      return new Response("", { status: 500 });
+    return jsonResponse({ error: "unexpected", url }, 500);
+  };
+  await withPlugin(fetchImpl, async (loader) => {
+    const controller = new AbortController();
+    const response = await loader.fetch("https://api.capy.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({ model: "anthropic/claude-fable-5", messages: [{ role: "user", content: "hi" }], stream: true }),
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    controller.abort();
+    await Promise.race([
+      interrupted,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("interruptJam not called")), 1000)),
+    ]);
+    await reader.cancel().catch(() => {});
+  });
+  assert.equal(calls.some((call) => call.url.includes("/jams/jam_1/interrupt")), true);
+});

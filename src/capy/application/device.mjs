@@ -1,23 +1,15 @@
 import { accountKey } from "../domain/account.mjs";
+import { SharedInflight } from "./shared-inflight.mjs";
 
 export class DeviceUseCase {
   runtime;
-  inflight = new Map;
+  inflight = new SharedInflight();
   constructor(runtime) {
     this.runtime = runtime;
   }
   async ensure(session, signal) {
     const key = accountKey(session);
-    const hit = this.inflight.get(key);
-    if (hit)
-      return await hit;
-    const task = this.runtime.ensure(session, signal);
-    this.inflight.set(key, task);
-    try {
-      return await task;
-    } finally {
-      this.inflight.delete(key);
-    }
+    return await this.inflight.run(key, (sharedSignal) => this.runtime.ensure(session, sharedSignal), signal);
   }
   peek(session) {
     return this.runtime.peek(session);
