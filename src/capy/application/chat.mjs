@@ -747,6 +747,13 @@ export class ChatUseCase {
         }
         throw error;
       }
+      if (detail?.servedModelId && detail.servedModelId !== modelId) {
+        this.options.logger?.warn("Capy 服务端已切换实际执行模型（常见于付费模型额度不足自动降级为免费模型）", {
+          requested: modelId,
+          served: detail.servedModelId,
+          jamId: thread.id,
+        });
+      }
       const blocked = askError(detail);
       if (blocked) {
         askBlocked = true;
@@ -1157,6 +1164,8 @@ export class ChatUseCase {
       return blocked;
     const status = String(detail?.status ?? "").toLowerCase();
     const runStatus = String(detail?.runStatus ?? "").toLowerCase();
+    if (status === "waiting" || runStatus === "waiting")
+      return new CapyError("upstream_unavailable", "Capy 线程正在等待人工处理");
     if (status !== "failed" && runStatus !== "failed")
       return null;
     const events = await this.options.app.getJamEvents(jwt, orgId, jamId, signal, clientId).catch(() => []);

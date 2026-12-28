@@ -818,3 +818,43 @@ test("ChatUseCase：续轮前先 fail 未执行并行工具并清空滞留 pendi
   assert.deepEqual(turn2, [{ type: "delta", text: "turn2-ok" }, { type: "done" }])
   assert.equal(responses.get("inv_2")?.result?.isError, true)
 })
+
+test("shapeClientResult(bash)：Chat Completions 无 isError 时能从结构化退出码识别非零失败", () => {
+  const codexErr = shapeClientResult("bash", { command: "git rev-parse" }, "Process exited with code 128\nOutput:\nfatal: not a git repository", false)
+  assert.equal(codexErr.exitCode, 128)
+  assert.equal(codexErr.isError, true)
+  assert.equal(codexErr.stderr, codexErr.stdout)
+
+  const headerErr = shapeClientResult("bash", { command: "ls" }, "Exit code: 2\nNo such file", false)
+  assert.equal(headerErr.exitCode, 2)
+  assert.equal(headerErr.isError, true)
+
+  const jsonErr = shapeClientResult("bash", { command: "ls" }, JSON.stringify({ output: "err", metadata: { exit_code: 1 } }), false)
+  assert.equal(jsonErr.exitCode, 1)
+  assert.equal(jsonErr.isError, true)
+
+  const okZero = shapeClientResult("bash", { command: "ls" }, "Process exited with code 0\nOutput:\nok", false)
+  assert.equal(okZero.exitCode, 0)
+  assert.equal(okZero.isError, false)
+  assert.equal(okZero.stderr, "")
+})
+
+test("JamSession：realtime 在 subscribed 前即报错时 waitSubscribed 立刻解除，不空等超时", async () => {
+  const realtime = {
+    async* stream() {
+      throw new Error("boom before subscribed")
+    },
+  }
+  const session = new JamSession({
+    jamId: "jam_fast_fail",
+    realtime,
+    token: "jwt",
+    refreshToken: async () => "jwt",
+  })
+  const started = Date.now()
+  session.start()
+  const ok = await session.waitSubscribed(5000)
+  assert.equal(ok, false)
+  assert.ok(Date.now() - started < 500)
+  session.close()
+})

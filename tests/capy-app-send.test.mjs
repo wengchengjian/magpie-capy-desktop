@@ -75,3 +75,64 @@ test("CapyAppClient.sendMessage：最小载荷显式 null/空数组并生成 cli
     (error) => error instanceof CapyError && error.kind === "upstream_error" && error.detail === "NotFound",
   );
 });
+
+test("CapyAppClient.getJam：解析 servedModel 字段以便识别服务端模型降级", async () => {
+  const fetchImpl = fakeFetch(async () => new Response(
+    `${JSON.stringify({
+      shape: "detail",
+      type: "records",
+      records: [{
+        id: "jam_1",
+        status: "running",
+        runStatus: "running",
+        servedModel: { modelId: "particle/particle-1", reasoningMode: "high" },
+      }],
+    })}\n`,
+    { status: 200, headers: { "content-type": "application/x-ndjson" } },
+  ));
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION });
+  const detail = await app.getJam("jwt-token", "org_1", "jam_1");
+  assert.equal(detail.id, "jam_1");
+  assert.equal(detail.servedModelId, "particle/particle-1");
+});
+
+test("CapyAppClient.listModels：拉取桌面端 /app/models 并识别 ads / 0 费率免费模型与 limits.context", async () => {
+  const fetchImpl = fakeFetch(async () => jsonResponse([
+    {
+      id: "deepseek/deepseek-v4.1-flash-1214-ads",
+      name: "DeepSeek V4.1 Flash 1214",
+      efforts: ["none", "low", "high", "max"],
+      limits: { context: 1048576, output: 65536 },
+      pricing: { input: 0, output: 0 },
+      route: { kind: "capy", label: "Capy" },
+      ads: true,
+    },
+    {
+      id: "zai/glm-5.3-flash-ads",
+      name: "GLM-5.3-Flash",
+      efforts: ["low", "high", "max"],
+      limits: { context: 200000, output: 32768 },
+      pricing: { input: 0, output: 0 },
+      ads: true,
+    },
+    {
+      id: "deepseek/deepseek-v4.1-flash-1214",
+      name: "DeepSeek V4.1 Flash 1214",
+      efforts: ["none", "low", "high", "max"],
+      limits: { context: 1048576, output: 65536 },
+      pricing: { input: 0.2, output: 0.8 },
+      route: { kind: "capy", label: "Capy" },
+    },
+  ]));
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => FALLBACK_DESKTOP_VERSION });
+  const result = await app.listModels("jwt-token", "org_1", undefined, "0123456789abcdef0123456789abcdef");
+  assert.equal(fetchImpl.calls[0].url, "https://api.capy.ai/app/models?orgId=org_1");
+  assert.equal(result.items.length, 3);
+  assert.equal(result.items[0].id, "deepseek/deepseek-v4.1-flash-1214-ads");
+  assert.equal(result.items[0].free, true);
+  assert.equal(result.items[0].ads, true);
+  assert.equal(result.items[0].context, 1048576);
+  assert.deepEqual(result.items[0].reasoningModes, ["none", "low", "high", "max"]);
+  assert.equal(result.items[1].free, true);
+  assert.equal(result.items[2].free, undefined);
+});

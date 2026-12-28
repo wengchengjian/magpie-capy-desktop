@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.21 — 2026-12-28
+
+**拉取桌面端 `/app/models` 免费模型目录，修复 Codex 误劫持内部 worktree 探测命令与实时流长时间卡死**
+
+- 登录后模型目录优先请求 Capy 桌面端 `GET /app/models?orgId=...`（公共 `/api/v1/models` 作为兜底），自动识别 `ads: true` 与 0 费率的免费模型（如 `deepseek/deepseek-v4.1-flash-1214-ads`、`deepseek/deepseek-v4.1-flash-ads`、`zai/glm-5.3-flash-ads`）及对应上下文窗口和推理档位。
+- 无头设备实现 Capy 0.14.1 的内部元数据接口 `context_scan` 与 `workspace_index`（绕过 `nativeToolGuard` 直接返回合法空结构），并新增 `isInternalWorktreeProbe` 拦截针对合成 worktree（`.capy/worktrees/...`）或损坏 `git -C 'fatal:...'` 的回退 `bash` 探测，彻底消除 Codex 首轮误执行多条报错命令的问题；同时增强 `shapeClientResult("bash")` 从 Chat Completions 结构化输出识别非零退出码。
+- 修复 `RealtimeClient` 对 `provider-status`/`tool-activity` 等非进展 `delta` 无条件重置 90s 空闲计时器导致流无限悬挂的问题，仅在真正产出进展的事件上重置超时；补齐 `run-end` 的 `waiting`/`aborted`/`cancelled`/`interrupted`/空状态处理与 `finish()` 唤醒兜底，并让 `JamSession.waitSubscribed` 在建连前失败时立即退出。
+- `CapyAppClient.getJam` 新增解析 `servedModel` 字段，`ChatUseCase` 在服务端发生模型切换/降级（如付费模型额度不足自动降级到 `particle/particle-1`）时输出明确告警日志。
+
 ## 0.3.20 — 2026-12-28
 
 **修复流式报错后会话锁死 503，并全面加固流生命周期、设备隧道与错误分类（Fixes #24）**

@@ -347,6 +347,12 @@ export class RealtimeClient {
       closed = true;
       cleanup();
       closeSocket();
+      if (pendingResolve) {
+        const resolve = pendingResolve;
+        pendingResolve = null;
+        pendingReject = null;
+        resolve({ value: undefined, done: true });
+      }
     };
     const next = () => {
       if (queue.length > 0) {
@@ -500,14 +506,17 @@ export class RealtimeClient {
         if (!event || typeof event !== "object" || Array.isArray(event))
           return;
         if (event.type === "text-delta" && typeof event.text === "string" && event.text) {
+          resetIdleTimer();
           emitDelta(event.text);
           return;
         }
         if (event.type === "reasoning-delta" && typeof event.text === "string" && event.text) {
+          resetIdleTimer();
           emitReasoning(event.text);
           return;
         }
         if (event.type === "tool-input-start") {
+          resetIdleTimer();
           if (event.name === "message_user") {
             messageInputs.set(String(event.id ?? ""), "");
             return;
@@ -517,6 +526,7 @@ export class RealtimeClient {
           return;
         }
         if (event.type === "tool-input-delta" && (event.name === "message_user" || messageInputs.has(String(event.id ?? "")))) {
+          resetIdleTimer();
           const id = String(event.id ?? "");
           const next = `${messageInputs.get(id) ?? ""}${typeof event.text === "string" ? event.text : ""}`;
           messageInputs.set(id, next);
@@ -527,7 +537,12 @@ export class RealtimeClient {
           }
           return;
         }
+        if (event.type === "tool-input-delta") {
+          resetIdleTimer();
+          return;
+        }
         if (event.type === "tool-call") {
+          resetIdleTimer();
           if (event.name === "message_user") {
             messageInputs.delete(String(event.id ?? ""));
             const input = messageUserInput(event.input);
@@ -553,13 +568,18 @@ export class RealtimeClient {
       }
       if (type === "run-end") {
         clearSettle();
-        const status = typeof delta.status === "string" ? delta.status : "";
-        if (status === "failed") {
+        const status = typeof delta.status === "string" ? delta.status.toLowerCase() : "";
+        if (status === "failed" || status === "waiting") {
           push({ type: "failed" });
           finish();
           return;
         }
-        if (status === "done" || status === "idle") {
+        if (status === "aborted" || status === "cancelled" || status === "interrupted") {
+          push({ type: "error", error: new CapyError("upstream_unavailable", "Capy 线程被中止") });
+          finish();
+          return;
+        }
+        if (status === "done" || status === "idle" || status === "") {
           finish({ type: "done" });
           return;
         }
@@ -582,8 +602,10 @@ export class RealtimeClient {
         }
         return;
       }
-      if (type === "turn-start" || type === "run-start") {
-        nativeToolPending = false;
+      if (type === "turn-start" || type === "run-start" || type === "compaction-start") {
+        resetIdleTimer();
+        if (type !== "compaction-start")
+          nativeToolPending = false;
         clearSettle();
       }
     };
@@ -614,10 +636,8 @@ export class RealtimeClient {
         return;
       }
       if (type === "delta") {
-        if (frame.jamId === jamId) {
-          resetIdleTimer();
+        if (frame.jamId === jamId)
           handleDelta(frame.delta);
-        }
         return;
       }
       if (type === "error") {
