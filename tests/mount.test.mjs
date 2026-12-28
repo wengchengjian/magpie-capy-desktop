@@ -70,7 +70,7 @@ test("_internal 是对象，helper 不暴露成顶层函数导出", () => {
   assert.equal(_internal.PROVIDER, "capy")
   assert.equal(typeof _internal.staticModels, "function")
   assert.ok(Array.isArray(_internal.MODELS))
-  assert.ok(_internal.MODELS.length >= 62)
+  assert.equal(_internal.MODELS.filter(model => model.context > 0).length, 77)
 })
 
 test("九项钩子齐全", async () => {
@@ -188,7 +188,12 @@ test("loader.fetch：无效登录态返回 401；不支持的端点返回 501；
 test("provider.models：未登录返回静态模型表；条目 API 字段完整；free 只给三个已知免费模型", async () => {
   const plugin = await CapyAuthPlugin({ client: {} })
   const models = await plugin.provider.models({}, { auth: null })
-  assert.ok(models && Object.keys(models).length > 0)
+  assert.equal(Object.keys(models).length, 79)
+  assert.equal(models["google/gemini-helium"].limit.context, 1_048_576)
+  assert.equal(models["openai/gpt-6.3-astra"].limit.context, 1_050_000)
+  assert.equal(models["qwen/qwen4-max"].limit.context, 262_144)
+  assert.ok(models["anthropic/claude-haiku-4-5"].variants.persistent)
+  assert.equal(models["meituan/longcat-2.0"], undefined)
   const freeIds = Object.values(models).filter((model) => model.free === true).map((model) => model.id).sort()
   assert.deepEqual(freeIds, [
     "deepseek/deepseek-v4.1-flash-ads",

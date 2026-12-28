@@ -1,10 +1,10 @@
 # 实现细节与逆向结论
 
-本文记录 `magpie-capy-desktop` 的协议对齐依据、Capy 桌面端 0.13.1 的逆向结论，以及安全边界。README 只保留用户需要知道的内容。
+本文记录 `magpie-capy-desktop` 的协议对齐依据、Capy 桌面端 0.14.1 的逆向结论，以及安全边界。README 只保留用户需要知道的内容。
 
 ## 1. 逆向对象与范围
 
-- 本机 Capy 桌面端版本：`0.13.1`，Electron `45.3.3`，Chromium `156.0.8078.100`。
+- 本机 Capy 桌面端版本：`0.14.1`，Electron `45.3.3`，Chromium `156.0.8078.100`。
 - 主进程：`resources/app.asar` 解包后的 `out/main/main.js`；渲染层：`resources/renderer/assets/index-*.js`、`jams-*.js`、`palette-*.js`、`store.worker-*.js` 等。
 - 逆向只读取安装包与公开协议字段，不读取或输出本机 `%APPDATA%\Capy` 下的任何凭据值。
 - 本插件不拿本机已登录账号做真实对话或建线程；真实联调需要单独确认。
@@ -19,7 +19,7 @@
 | `x-capy-client-id` | `localStorage["capy-web:client-id"]`，由 `crypto.randomUUID().replaceAll("-", "")` 生成并持久化，32 位十六进制 | 每账号生成并持久化 32 位十六进制；旧记录用 `sha256(uid:orgId:clientJwt)` 前 32 位稳定回退 |
 | `x-capy-client-timezone` | `Intl.DateTimeFormat().resolvedOptions().timeZone` | 使用运行时 IANA 时区，回退 `UTC` |
 | `x-capy-client-surface` | `desktop`（`window.capyDesktop` 存在时） | 固定 `desktop` |
-| `user-agent` | Electron 默认 UA：`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.13.1 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36` | 同左；下载页版本探测失败时回退 `0.13.1` |
+| `user-agent` | Electron 默认 UA：`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.14.1 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36` | App 请求和设备握手共用下载页版本探测器，初始值为 `0.14.1` |
 | `origin` | `capy://app` | `capy://app` |
 | `sec-ch-ua` | Chromium 156 的 GREASE 品牌 + `Chromium` 156 | `"Not:A-Brand";v="8", "Chromium";v="156"` |
 | `sec-fetch-*` | `empty` / `cors` / `cross-site` | 同左 |
@@ -87,7 +87,7 @@
 
 ## 3. createJam 载荷
 
-当前 0.13.1 渲染层构造器（`palette-*.js` 中的 `N0`）只写入有值字段，缺失字段为 `undefined`，JSON 序列化时省略，不是显式 `null`。
+0.13.1 渲染层构造器（`palette-*.js` 中的 `N0`）只写入有值字段，缺失字段为 `undefined`，JSON 序列化时省略，不是显式 `null`。
 
 本插件发送：
 
@@ -121,7 +121,7 @@
 - 同一目录出现在多个设备时，优先本机主机名对应的设备、已连接的外部设备（如桌面端），最后才是无头设备；匹配到的设备离线时退回无头设备。
 - 匹配成功返回 `{ projectId, deviceId, workspace: { kind: "linked", root } }`；匹配不到返回空，退回无项目线程。
 - 固定环境变量任意一个存在时，自动解析整体关闭，按固定值发送。
-- `clientKey` 当前桌面端默认等于 `requestId`；旧版抓包（0.9.2）曾使用独立 UUID，本插件以 0.13.1 代码为准。
+- `clientKey` 当前桌面端默认等于 `requestId`；旧版抓包（0.9.2）曾使用独立 UUID，0.14.1 仍使用相同字段。
 - `deviceGrant`：桌面端在创建 device jam 前会尝试签 `thread-grant`，但生产版 0.13.1 只对 staging tunnel host 配置了 device trust pin；生产 tunnel host 没有 pin，device trust 关闭，渲染层 signer 返回 `undefined`，`lV` 直接返回，因此生产桌面端实际不发送 `deviceGrant`。本插件不实现该字段。
 - `promptVariant`：桌面端 UI 有 `Default` / `Minimal` 两档，默认 `default`；实验 `prompt_variants` 未开启时桌面端完全不发该字段。本插件默认不发 `promptVariant`；设置 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 才显式尝试 `minimal`，遇 403 自动回退为不带 variant 并记住该账号。
 
@@ -149,7 +149,7 @@
     }
   ],
   "worktreeBase": "...",
-  "clientVersion": "desktop 0.13.1",
+  "clientVersion": "desktop 0.14.1",
   "hardware": {
     "formFactor": "desktop",
     "vendor": "ASUS",
@@ -230,9 +230,9 @@
 
 ## 6. 模型与额度
 
-- 静态快照 62 条，另加两条免费广告模型 `zai/glm-5.3-flash-ads`、`deepseek/deepseek-v4.1-flash-ads`。
-- 免费模型只按厂商声明：`particle/particle-1`、`zai/glm-5.3-flash-ads`、`deepseek/deepseek-v4.1-flash-ads`；不从 rate 反推。
-- `provider.models` 每条模型写全 `capabilities.input` 五个布尔、`capabilities.output` 五个布尔、`toolcall`、`attachment`、`reasoning`、`temperature: false`、`interleaved: false`、`modalities`、`variants`；`free` 仅在 true 时写；`limit` 不猜上下文。
+- 静态快照 77 条，另加两条免费广告模型 `zai/glm-5.3-flash-ads`、`deepseek/deepseek-v4.1-flash-ads`。
+- 账号目录成功返回时只保留原有条目和推理档位。免费标记按 [Capy 模型与价格](https://docs.capy.ai/models-and-pricing) 匹配完整 ID，包含 DeepSeek V4.1 Flash 1214 广告版。
+- `provider.models` 每条模型写全 `capabilities.input` 五个布尔、`capabilities.output` 五个布尔、`toolcall`、`attachment`、`reasoning`、`temperature: false`、`interleaved: false`、`modalities`、`variants`；`free` 仅在 true 时写；`limit.context` 取自 0.14.1 桌面端的标准模式窗口。按 ID 匹配，未知模型留空。member_seat 按 billing 选择订阅窗口，渠道无法识别时采用该模型已知订阅中的最小值。
 - 额度窗口：余额（无限/可用/已用尽/未知）、Token（附加）、无头设备（附加）。`resetsAt` 统一转 ISO；`aside` 窗口不写 `amount`/`limit`。
 - 签到：Capy 无每日签到，`checkin` 返回 `outcome: "inactive"`。
 

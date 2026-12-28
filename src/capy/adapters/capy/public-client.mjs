@@ -4,6 +4,8 @@ import { createGuardedFetch } from "../platform/guarded-fetch.mjs";
 import { fetchWith429Retry, MAX_429_RETRIES, requestJson } from "../platform/http.mjs";
 import { UA } from "./client-version.mjs";
 import { CAPY_PUBLIC, publicHeaders } from "./endpoints.mjs";
+import { modelContext } from "./static-catalog.mjs";
+
 function rawModels(items) {
   if (!Array.isArray(items))
     return [];
@@ -17,6 +19,7 @@ function rawModels(items) {
     const modes = Array.isArray(record.reasoningModes) ? record.reasoningModes.filter((mode) => typeof mode === "string") : undefined;
     return [{
       id,
+      context: modelContext(record),
       ...typeof record.name === "string" ? { name: record.name } : {},
       ...modes ? { reasoningModes: modes } : {}
     }];
