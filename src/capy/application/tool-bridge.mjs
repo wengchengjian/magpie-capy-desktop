@@ -345,19 +345,52 @@ function patchPaths(patchText) {
   return { added, modified, deleted, moved };
 }
 
+const BASH_EXIT_CODE_LINE = /^\s*(?:Process exited with code|Exit code:|Command exited with status)\s+(-?\d+)\b/iu;
+
+function parseBashExitCode(text) {
+  const match = BASH_EXIT_CODE_LINE.exec(text);
+  if (match) {
+    const code = Number.parseInt(match[1], 10);
+    if (Number.isInteger(code))
+      return code;
+  }
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const candidates = [
+          parsed.exit_code,
+          parsed.exitCode,
+          parsed.metadata?.exit_code,
+          parsed.metadata?.exitCode
+        ];
+        for (const value of candidates) {
+          if (typeof value === "number" && Number.isInteger(value))
+            return value;
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
 export function shapeClientResult(handler, params, content, isError = false) {
   const text = typeof content === "string" ? content : content == null ? "" : String(content);
   const error = isError === true;
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   if (handler === "bash" || handler === "shell") {
+    const parsedExitCode = error ? null : parseBashExitCode(text);
+    const failed = error || (parsedExitCode !== null && parsedExitCode !== 0);
+    const exitCode = error ? 1 : (parsedExitCode ?? 0);
     return {
       kind: "bash",
       stdout: text,
-      stderr: error ? text : "",
-      exitCode: error ? 1 : 0,
+      stderr: failed ? text : "",
+      exitCode,
       durationMs: 0,
       timedOut: false,
-      isError: error
+      isError: failed
     };
   }
   if (handler === "read") {

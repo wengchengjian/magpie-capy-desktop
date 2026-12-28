@@ -5,6 +5,7 @@ import { MAX_429_RETRIES, requestJson } from "../platform/http.mjs";
 import { ClerkClient } from "./clerk-client.mjs";
 import { createDesktopVersionProbe, desktopUserAgent } from "./client-version.mjs";
 import { CAPY_APP, clientHeaders, storeHeaders } from "./endpoints.mjs";
+import { modelContext } from "./static-catalog.mjs";
 
 function deviceOs() {
   if (process.platform === "win32")
@@ -92,6 +93,48 @@ export class CapyAppClient {
       plaintext,
       ...key && typeof key === "object" && !Array.isArray(key) && typeof key.id === "string" ? { keyId: String(key.id) } : {}
     };
+  }
+
+  async listModels(jwt, orgId, signal, clientId = "") {
+    const query = orgId ? `?orgId=${encodeURIComponent(orgId)}` : "";
+    const body = await this.json(jwt, `/models${query}`, {
+      method: "GET",
+      ...signal ? { signal } : {}
+    }, {}, undefined, clientId);
+    const list = Array.isArray(body) ? body : body && typeof body === "object" && Array.isArray(body.items) ? body.items : [];
+    const items = list.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        return [];
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      if (!id)
+        return [];
+      const efforts = Array.isArray(item.efforts)
+        ? item.efforts.filter((mode) => typeof mode === "string" && mode.trim())
+        : Array.isArray(item.reasoningModes)
+          ? item.reasoningModes.filter((mode) => typeof mode === "string" && mode.trim())
+          : undefined;
+      const limitContext = Number(item.limits?.context);
+      const context = Number.isFinite(limitContext) && limitContext > 0 ? limitContext : modelContext(item);
+      const pricing = item.pricing && typeof item.pricing === "object" && !Array.isArray(item.pricing) ? item.pricing : null;
+      const routeKind = typeof item.route?.kind === "string" ? item.route.kind : "";
+      const zeroCapyPricing = Boolean(
+        pricing
+        && Number(pricing.input) === 0
+        && Number(pricing.output) === 0
+        && (!routeKind || routeKind === "capy")
+      );
+      const ads = item.ads === true;
+      const free = ads || zeroCapyPricing;
+      return [{
+        id,
+        ...typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {},
+        ...efforts ? { reasoningModes: efforts } : {},
+        ...context ? { context } : {},
+        ...ads ? { ads: true } : {},
+        ...free ? { free: true } : {}
+      }];
+    });
+    return { items };
   }
 
   async listDevices(jwt, orgId, signal, clientId = "") {
@@ -355,11 +398,17 @@ export class CapyAppClient {
           continue;
         if (typeof record.id === "string" && record.id && record.id !== jamId)
           continue;
+        const servedModelId = typeof record.servedModel === "string"
+          ? record.servedModel.trim()
+          : record.servedModel && typeof record.servedModel === "object" && !Array.isArray(record.servedModel) && typeof record.servedModel.modelId === "string"
+            ? record.servedModel.modelId.trim()
+            : "";
         return {
           id: String(record.id ?? jamId),
           status: String(record.status ?? ""),
           ...typeof record.runStatus === "string" ? { runStatus: record.runStatus } : {},
-          ...record.ask === null || record.ask && typeof record.ask === "object" ? { ask: record.ask } : {}
+          ...record.ask === null || record.ask && typeof record.ask === "object" ? { ask: record.ask } : {},
+          ...servedModelId ? { servedModelId } : {}
         };
       }
       if (Array.isArray(frame.missing) && frame.missing.includes(jamId))

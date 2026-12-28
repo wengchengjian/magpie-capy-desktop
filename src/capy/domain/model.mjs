@@ -42,7 +42,7 @@ export function describeModel(raw, options) {
     id,
     name,
     vendor: vendorOf(id),
-    free: isFreeModel(id),
+    free: raw.free === true || raw.ads === true || isFreeModel(id),
     context: raw.context,
     reasoningModes,
     capabilities: {

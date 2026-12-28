@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.20` |
+| 当前版本 | `0.3.21` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.14.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -16,16 +16,22 @@
 ## 二、当前状态（2026-12-28）
 
 ```text
-功能分支    fix/issue-24-stability-0.3.20
-版本        0.3.20
+功能分支    fix/codex-worktree-probe-and-hang
+版本        0.3.21
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.14.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 52 个协议实现） |
-| `tests/` | 43 个 / 620 条（`node --test` 全过） |
+| `tests/` | 43 个 / 628 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
+
+0.3.21 本地验证
+
+- 628 项测试通过（较 0.3.20 新增 8 条回归单测），覆盖桌面端 `/app/models` 免费/广告模型目录拉取、`context_scan` / `workspace_index` 内部接口、`isInternalWorktreeProbe` 防止 worktree 探测被 `toolBridge` 劫持、`shapeClientResult("bash")` 结构化退出码解析、`RealtimeClient` 非进展 delta 不重置空闲超时与 `run-end` 状态处理、`JamSession.waitSubscribed` 快速失败以及 `getJam` 解析 `servedModel`。
+- 已通过 `codex-cli` 实测 `capy/deepseek/deepseek-v4.1-flash-1214-ads`（基础问答、联网检索与本地工作目录读取权限验证），零报错命令且无卡死。
+- 插件检查、文档检查、错误码、UA、隐私扫描与维护台账检查全过。
 
 0.3.20 本地验证
 

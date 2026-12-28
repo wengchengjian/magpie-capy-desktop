@@ -97,6 +97,7 @@ export class JamSession {
         if (!this.closed)
           this.queue.fail(error);
       } finally {
+        this.resolveSubscribed?.();
         if (!this.closed)
           this.queue.close();
       }
@@ -140,6 +141,7 @@ export class JamSession {
     if (this.closed)
       return;
     this.closed = true;
+    this.resolveSubscribed?.();
     this.controller.abort();
     try {
       this.iterator?.return?.();

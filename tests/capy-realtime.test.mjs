@@ -300,3 +300,60 @@ test("RealtimeClient：按账号隔离熔断且 4001/4003 认证关闭不触发�
   assert.equal(client.isAvailable("acct_a"), false)
   assert.equal(client.isAvailable("acct_b"), true)
 })
+
+test("RealtimeClient：provider-status/tool-activity 等非进展 delta 不重置空闲超时，避免流无限悬挂", async () => {
+  const keepAlive = setTimeout(() => {}, 1000)
+  try {
+    FakeWebSocket.instances = []
+    const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, idleTimeoutMs: 40, settleMs: 5 })
+    const iterator = client.stream({ token: "jwt", jamId: "jam_stall" })
+    const pending = iterator.next()
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.message(JSON.stringify({ type: "subscribed", scopes: ["jam:jam_stall"] }))
+    const spam = setInterval(() => {
+      if (ws.readyState === 1) {
+        ws.message(delta("jam_stall", { type: "provider-status", state: "retrying", reason: "stall", silentMs: 5000 }))
+        ws.message(delta("jam_stall", { type: "tool-activity", toolCallId: "t1", calls: [] }))
+      }
+    }, 10)
+    try {
+      await assert.rejects(
+        () => pending,
+        (error) => error?.kind === "upstream_timeout" && error?.status === 504,
+      )
+    } finally {
+      clearInterval(spam)
+    }
+  } finally {
+    clearTimeout(keepAlive)
+  }
+})
+
+test("RealtimeClient：run-end waiting 产出 failed，aborted/cancelled 产出中止错误，空状态产出 done", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+
+  const waitIter = client.stream({ token: "jwt", jamId: "jam_wait" })
+  const waitFirst = waitIter.next()
+  FakeWebSocket.instances[0].open()
+  FakeWebSocket.instances[0].message(delta("jam_wait", { type: "run-end", status: "waiting" }))
+  assert.deepEqual(await waitFirst, { value: { type: "failed" }, done: false })
+  assert.equal((await waitIter.next()).done, true)
+
+  const abortIter = client.stream({ token: "jwt", jamId: "jam_abort" })
+  const abortFirst = abortIter.next()
+  FakeWebSocket.instances[1].open()
+  FakeWebSocket.instances[1].message(delta("jam_abort", { type: "run-end", status: "cancelled" }))
+  const abortStep = await abortFirst
+  assert.equal(abortStep.value.type, "error")
+  assert.equal(abortStep.value.error.kind, "upstream_unavailable")
+  assert.equal((await abortIter.next()).done, true)
+
+  const emptyIter = client.stream({ token: "jwt", jamId: "jam_empty_end" })
+  const emptyFirst = emptyIter.next()
+  FakeWebSocket.instances[2].open()
+  FakeWebSocket.instances[2].message(delta("jam_empty_end", { type: "run-end" }))
+  assert.deepEqual(await emptyFirst, { value: { type: "done" }, done: false })
+  assert.equal((await emptyIter.next()).done, true)
+})

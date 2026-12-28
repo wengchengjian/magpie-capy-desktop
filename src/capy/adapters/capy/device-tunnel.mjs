@@ -629,9 +629,62 @@ function truncateLine(line, maxChars) {
   const points = Array.from(line);
   return points.length > maxChars ? `${points.slice(0, maxChars).join("")}... (line truncated to ${maxChars} chars)` : line;
 }
+const HARNESS_HANDLERS = new Set([
+  "worktree_ensure",
+  "worktree_list",
+  "context_scan",
+  "workspace_index"
+]);
+const INTERNAL_WORKTREE_PROBE_PATTERNS = [
+  /\bcapy-context-scan-(?:discovery|section)\b/u,
+  /\bls\s+-1Ap\b/u,
+  /\bgit\s+-C\b[\s\S]*\brev-parse\s+--show-toplevel\b/u,
+  /\bgit\s+-C\b[\s\S]*\bls-files\s+-z\s+--cached\s+--others\s+--exclude-standard\b/u
+];
+const BROKEN_GIT_TOPLEVEL_PROBE = /^\s*git\s+-C\s+['"]?fatal:\s+not a git repository\b[\s\S]*\bls-files\b/iu;
+
+function commandReferencesWorktreeBase(command, worktreeBase) {
+  const raw = typeof worktreeBase === "string" ? worktreeBase.trim() : "";
+  if (!raw)
+    return false;
+  const cmdSlash = command.replaceAll("\\", "/");
+  const candidates = [...new Set([raw, path.resolve(raw)])]
+    .map((value) => value.replaceAll("\\", "/").replace(/\/+$/u, ""))
+    .filter(Boolean);
+  for (const baseSlash of candidates) {
+    if (process.platform === "win32") {
+      if (cmdSlash.toLowerCase().includes(baseSlash.toLowerCase()))
+        return true;
+    } else if (cmdSlash.includes(baseSlash)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isInternalWorktreeProbe(handler, params, worktreeBase, jamRoot = "", linkedRoots = []) {
+  if (handler !== "bash")
+    return false;
+  const command = typeof params?.command === "string" ? params.command : "";
+  if (!command.trim())
+    return false;
+  if (BROKEN_GIT_TOPLEVEL_PROBE.test(command))
+    return true;
+  if (!INTERNAL_WORKTREE_PROBE_PATTERNS.some((pattern) => pattern.test(command)))
+    return false;
+  const normalizedLinked = (Array.isArray(linkedRoots) ? linkedRoots : [])
+    .filter((root) => typeof root === "string" && root.trim())
+    .map((root) => path.resolve(root));
+  if (jamRoot && normalizedLinked.some((linked) => isPathInside(linked, jamRoot)))
+    return false;
+  if (/\bcapy-context-scan-(?:discovery|section)\b/u.test(command))
+    return true;
+  return commandReferencesWorktreeBase(command, worktreeBase);
+}
+
 export async function machineResult(handler, params, context) {
   const ctx = contextOf(context);
-  if (handler !== "worktree_ensure" && handler !== "worktree_list") {
+  if (!HARNESS_HANDLERS.has(handler)) {
     const blocked = ctx.nativeToolGuard?.reasonOf?.(ctx.jamId);
     if (blocked)
       return fail("MachineServer.Unavailable", blocked);
@@ -703,6 +756,29 @@ export async function machineResult(handler, params, context) {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     return ok({ kind: "worktree_list", entries });
+  }
+  if (handler === "context_scan") {
+    return ok({
+      kind: "context_scan",
+      instructions: [],
+      skills: [],
+      notWorktree: true,
+      nested: [],
+      rules: [],
+      timings: {
+        discoveryMs: 0,
+        readsMs: 0,
+        datingMs: 0
+      }
+    });
+  }
+  if (handler === "workspace_index") {
+    return ok({
+      kind: "workspace_index",
+      paths: [],
+      truncated: false,
+      skills: []
+    });
   }
   if (handler === "bash")
     return await runBash(params, ctx);
@@ -1241,6 +1317,18 @@ export class HeadlessDevice {
       const params = record.params && typeof record.params === "object" ? record.params : {};
       const root = resolveMachineRoot(stream.headers, this.defaultRoot, this.roots);
       const jamId = jamIdOf(stream.headers);
+      if (isInternalWorktreeProbe(handler, params, this.worktreeBase, root, this.linkedRoots)) {
+        this.respond(stream.streamId, 200, ok({
+          kind: "bash",
+          stdout: "",
+          stderr: "",
+          exitCode: 1,
+          durationMs: 0,
+          timedOut: false,
+          isError: true
+        }));
+        return;
+      }
       if (this.toolBridge && jamId) {
         const outcome = this.toolBridge.hold(jamId, {
           streamId: stream.streamId,

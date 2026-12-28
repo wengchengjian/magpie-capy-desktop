@@ -15,10 +15,12 @@ import {
   FileSecretStore,
   defaultDeviceName,
   hardwareInfo,
+  isInternalWorktreeProbe,
   newInstallId,
   probeHardware,
   resolveWorktreeBase,
 } from "../src/capy/adapters/capy/device-tunnel.mjs"
+import { parseClientTools, ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs"
 import { isAccountSuspended } from "../src/capy/domain/errors.mjs"
 import {
   allowedHandlers,
@@ -898,5 +900,127 @@ test("HeadlessDevice：心跳无 pong 超时后自动断链并清理挂起 strea
   } finally {
     device.close()
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test("machineResult：context_scan 与 workspace_index 返回合法空结构并绕过 nativeToolGuard", async () => {
+  const base = tempDir()
+  try {
+    const guard = new NativeToolGuard()
+    guard.block("jam_scan", "Capy 内置工具已禁用")
+    const scan = await machineResult("context_scan", { root: join(base, "jam_scan") }, {
+      base,
+      root: base,
+      capability: "files",
+      jamId: "jam_scan",
+      nativeToolGuard: guard,
+    })
+    assert.equal(scan.status, "succeeded")
+    assert.equal(scan.result.kind, "context_scan")
+    assert.equal(scan.result.notWorktree, true)
+    assert.deepEqual(scan.result.instructions, [])
+    assert.deepEqual(scan.result.skills, [])
+    assert.deepEqual(scan.result.nested, [])
+    assert.deepEqual(scan.result.rules, [])
+
+    const idx = await machineResult("workspace_index", { root: join(base, "jam_scan") }, {
+      base,
+      root: base,
+      capability: "files",
+      jamId: "jam_scan",
+      nativeToolGuard: guard,
+    })
+    assert.equal(idx.status, "succeeded")
+    assert.deepEqual(idx.result, {
+      kind: "workspace_index",
+      paths: [],
+      truncated: false,
+      skills: [],
+    })
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test("HeadlessDevice：内部 worktree 探测 bash 不会被 toolBridge 劫持给客户端，正常 LLM bash 仍照常桥接", async () => {
+  const base = tempDir()
+  const linked = tempDir()
+  const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 })
+  const device = new HeadlessDevice({
+    credential: { orgId: "org_1", deviceId: "device_1", name: "host", token: "capyd_test_token" },
+    WebSocketImpl: FakeWebSocket,
+    worktreeBase: base,
+    capability: "full",
+    toolBridge: hub,
+  })
+  const frames = []
+  const binaries = []
+  device.send = (frame) => { frames.push(frame); return true }
+  device.sendBinary = (bytes) => {
+    const streamId = bytes.readUInt32BE(0)
+    binaries.push({ streamId, body: bytes.subarray(4) })
+  }
+  try {
+    const jamWorktree = join(base, "jam_probe_1")
+    assert.equal(isInternalWorktreeProbe("bash", { command: `ls -1Ap '${join(jamWorktree, ".agents", "skills")}'` }, base, jamWorktree), true)
+    assert.equal(isInternalWorktreeProbe("bash", { command: `git -C '${jamWorktree}' rev-parse --show-toplevel` }, base, jamWorktree), true)
+    assert.equal(isInternalWorktreeProbe("bash", { command: `git -C 'fatal: not a git repository (or any of the parent directories): .git' ls-files -z --cached --others --exclude-standard` }, base, jamWorktree), true)
+    assert.equal(isInternalWorktreeProbe("bash", { command: "ls -1Ap src" }, base, jamWorktree), false)
+    assert.equal(isInternalWorktreeProbe("bash", { command: `git -C '${linked}' rev-parse --show-toplevel` }, base, linked, [linked]), false)
+
+    hub.register("jam_probe_1", {
+      clientTools: parseClientTools([{
+        type: "function",
+        function: {
+          name: "exec_command",
+          description: "run shell command",
+          parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+        },
+      }]),
+      toolChoice: "auto",
+    })
+
+    const probeBody = Buffer.from(JSON.stringify({
+      invocationId: "inv_probe",
+      handler: "bash",
+      params: { command: `ls -1Ap '${join(jamWorktree, ".agents", "skills")}'` },
+    }))
+    await device.handleStream({
+      streamId: 10,
+      method: "POST",
+      path: "/v1/invocations",
+      headers: { "x-capy-thread": "jam_probe_1" },
+      chunks: [probeBody],
+      bytes: probeBody.length,
+    })
+    assert.equal(hub.pendingFor("jam_probe_1").length, 0)
+    const probeResp = binaries.find((item) => item.streamId === 10)
+    assert.ok(probeResp)
+    const probeEnvelope = JSON.parse(probeResp.body.toString("utf8"))
+    assert.equal(probeEnvelope.status, "succeeded")
+    assert.equal(probeEnvelope.result.kind, "bash")
+    assert.equal(probeEnvelope.result.exitCode, 1)
+    assert.equal(probeEnvelope.result.stdout, "")
+    assert.equal(probeEnvelope.result.isError, true)
+
+    const userBody = Buffer.from(JSON.stringify({
+      invocationId: "inv_real",
+      handler: "bash",
+      params: { command: "git status" },
+    }))
+    await device.handleStream({
+      streamId: 11,
+      method: "POST",
+      path: "/v1/invocations",
+      headers: { "x-capy-thread": "jam_probe_1" },
+      chunks: [userBody],
+      bytes: userBody.length,
+    })
+    assert.equal(hub.pendingFor("jam_probe_1").length, 1)
+    assert.equal(binaries.some((item) => item.streamId === 11), false)
+  } finally {
+    device.close()
+    rmSync(base, { recursive: true, force: true })
+    rmSync(linked, { recursive: true, force: true })
   }
 })

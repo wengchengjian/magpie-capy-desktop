@@ -3,6 +3,8 @@ export const MACHINE_TOOLS_ENV = "MAGPIE_CAPY_MACHINE_TOOLS";
 const FILE_HANDLERS = [
   "worktree_ensure",
   "worktree_list",
+  "context_scan",
+  "workspace_index",
   "read",
   "file_read",
   "write",

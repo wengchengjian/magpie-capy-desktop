@@ -339,6 +339,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger) })
   const catalog = new CatalogUseCase({
     publicPort: publicApi,
+    appPort: app,
+    getJwt: (session, signal) => chat.sessionJwt(session, signal),
     fallback: MODELS,
     toolsEnabled,
     cache,
@@ -352,6 +354,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     device,
     ids,
     clock,
+    logger,
     tools,
     toolsEnabled,
     nativeToolGuard,
@@ -368,7 +371,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
 
   async function modelsFor(session) {
     try {
-      const snapshot = await catalog.load(session.accessToken)
+      const snapshot = await catalog.load(session.accessToken, undefined, session)
       return modelMap(snapshot.models, providerId, toolsEnabled)
     } catch (error) {
       if (isAuthError(error)) throw error
@@ -378,7 +381,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
 
   function prewarm(session) {
     if (prewarmAbort.signal.aborted) return
-    void catalog.load(session.accessToken, prewarmAbort.signal).catch(() => {})
+    void catalog.load(session.accessToken, prewarmAbort.signal, session).catch(() => {})
     if (!prewarmDevice || deviceIdOverride) return
     void device.ensure(session, prewarmAbort.signal).catch(() => {})
     void (async () => {
@@ -631,7 +634,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               }
               const messages = sanitizeMessageUserMessages(requestBody.messages)
               const promptTokens = estimateTokensOfMessages(messages)
-              const snapshot = await catalog.load(session.accessToken, signal)
+              const snapshot = await catalog.load(session.accessToken, signal, session)
               const modelId = resolveModelId(requestBody.model, snapshot.models)
               const model = snapshot.models.find((item) => item.id === modelId)
               const reasoningMode = reasoningModeOf(requestBody, model)
