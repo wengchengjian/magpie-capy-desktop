@@ -179,7 +179,7 @@ test("loader.fetch：无效登录态返回 401；不支持的端点返回 501；
 
   const tooLarge = await valid.fetch("https://api.capy.ai/api/v1/chat/completions", {
     method: "POST",
-    body: "x".repeat(2 * 1024 * 1024 + 1),
+    body: "x".repeat(32 * 1024 * 1024 + 1),
   })
   assert.equal(tooLarge.status, 413)
   assert.equal((await tooLarge.json()).error.code, "invalid_request")

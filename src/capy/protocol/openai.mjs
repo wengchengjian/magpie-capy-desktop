@@ -6,8 +6,8 @@ export function parseChatRequest(body) {
   const messagesRaw = body.messages;
   if (!Array.isArray(messagesRaw) || messagesRaw.length === 0)
     throw invalid("messages 为空");
-  if (messagesRaw.length > 200)
-    throw invalid("messages 最多 200 条");
+  if (messagesRaw.length > 2000)
+    throw invalid("messages 最多 2000 条");
   const messages = messagesRaw.map(parseMessage);
   const model = typeof body.model === "string" ? body.model.trim() : "";
   if (!model)

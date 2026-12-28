@@ -4,6 +4,7 @@
 // 通过无头设备隧道把 magpie 的 OpenAI 兼容请求转成 Capy 原生线程与 SSE。
 // 协议实现参考 baiz329/magpie-capy-server（MIT），详见 NOTICE.md 与 docs/internals.md。
 
+import { spawn } from "node:child_process"
 import { createRefreshLock } from "./src/refresh-lock.mjs"
 import { createUsageCache } from "./src/usage-cache.mjs"
 import { uidOf } from "./src/credential.mjs"
@@ -80,7 +81,7 @@ const BASE = "https://api.capy.ai/api/v1"
 const SDK = "@ai-sdk/openai-compatible"
 const REFRESH_LEAD_MS = 24 * 3600_000
 const MAX_CONCURRENCY = 2
-const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 const SESSION_HEADER = "x-capy-session"
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNTllMGIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlYTU4MGMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTExODI3Ii8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDIiIGZpbGw9InVybCgjZykiLz48dGV4dCB4PSI2NCIgeT0iODIiIGZvbnQtc2l6ZT0iNTQiIGZvbnQtZmFtaWx5PSJzeXN0ZW0tdWksc2Fucy1zZXJpZiIgZm9udC13ZWlnaHQ9IjgwMCIgZmlsbD0iI2ZmZmZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+QzwvdGV4dD48L3N2Zz4="
 const MODELS = [...STATIC_CATALOG, ...EXTRA_FREE_MODELS]
@@ -133,7 +134,7 @@ function staticModels(providerId = PROVIDER, toolsEnabled = true) {
 
 function assertBodySize(bytes) {
   if (bytes > MAX_REQUEST_BODY_BYTES) {
-    throw new CapyError("invalid_request", "请求体超过 2MB 上限", { status: 413 })
+    throw new CapyError("invalid_request", "请求体超过 32MB 上限", { status: 413 })
   }
 }
 
@@ -162,7 +163,7 @@ async function readBodyText(input, init) {
     total += value.byteLength
     if (total > MAX_REQUEST_BODY_BYTES) {
       await reader.cancel().catch(() => undefined)
-      throw new CapyError("invalid_request", "请求体超过 2MB 上限", { status: 413 })
+      throw new CapyError("invalid_request", "请求体超过 32MB 上限", { status: 413 })
     }
     chunks.push(value)
   }
@@ -344,10 +345,42 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     fallback: MODELS,
     toolsEnabled,
     cache,
+    logger,
   })
   const usage = new UsageUseCase({ publicApi, cache })
   const tools = new PromptToolBridge()
   const workspaceResolver = new WorkspaceResolver({ app, clock })
+  const openOnAdsEnv = String(process.env.MAGPIE_CAPY_OPEN_ON_ADS ?? "").trim().toLowerCase()
+  const openOnAds = _options?.openOnAds === true
+    || _ctx?.options?.["open-on-ads"] === true
+    || openOnAdsEnv === "1"
+    || openOnAdsEnv === "true"
+    || openOnAdsEnv === "on"
+  const openedAdsAt = new Map()
+  const openThreadInBrowser = ({ jamId, url }) => {
+    if (!openOnAds || !jamId || !url || !/^[A-Za-z0-9_-]+$/u.test(jamId))
+      return
+    const now = clock.now()
+    const last = openedAdsAt.get(jamId) ?? 0
+    if (now - last < 60_000)
+      return
+    openedAdsAt.set(jamId, now)
+    if (openedAdsAt.size > 64) {
+      const oldest = openedAdsAt.keys().next().value
+      if (oldest !== undefined) openedAdsAt.delete(oldest)
+    }
+    try {
+      const child = process.platform === "win32"
+        ? spawn("cmd.exe", ["/c", "start", "", url], { windowsHide: true, stdio: "ignore", detached: true })
+        : process.platform === "darwin"
+          ? spawn("open", [url], { stdio: "ignore", detached: true })
+          : spawn("xdg-open", [url], { stdio: "ignore", detached: true })
+      child.unref()
+      logger.event("ads_thread_opened", { jamId, url })
+    } catch (error) {
+      logger.warn("自动打开 Capy 线程网页失败", { jamId, message: error instanceof Error ? error.message : String(error) })
+    }
+  }
   const chat = new ChatUseCase({
     app,
     publicApi,
@@ -355,6 +388,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     ids,
     clock,
     logger,
+    onAdsRequired: openThreadInBrowser,
     tools,
     toolsEnabled,
     nativeToolGuard,
@@ -431,6 +465,13 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
           label: "附带会话头",
           description: "打开后每个请求带 x-capy-session；关掉便于对比上游的缓存命中。",
           default: true,
+          placement: "top",
+        },
+        {
+          key: "open-on-ads",
+          label: "广告校验触发时打开线程页",
+          description: "免费广告模型触发广告加载提示时，用系统默认浏览器打开当前 Capy 线程页（也可设 MAGPIE_CAPY_OPEN_ON_ADS=1）。",
+          default: false,
           placement: "top",
         },
       ],
@@ -634,8 +675,18 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               }
               const messages = sanitizeMessageUserMessages(requestBody.messages)
               const promptTokens = estimateTokensOfMessages(messages)
-              const snapshot = await catalog.load(session.accessToken, signal, session)
-              const modelId = resolveModelId(requestBody.model, snapshot.models)
+              let snapshot = await catalog.load(session.accessToken, signal, session)
+              let modelId
+              try {
+                modelId = resolveModelId(requestBody.model, snapshot.models)
+              } catch (error) {
+                if (error instanceof CapyError && error.kind === "model_not_found") {
+                  snapshot = await catalog.load(session.accessToken, signal, session, { forceRefresh: true })
+                  modelId = resolveModelId(requestBody.model, snapshot.models)
+                } else {
+                  throw error
+                }
+              }
               const model = snapshot.models.find((item) => item.id === modelId)
               const reasoningMode = reasoningModeOf(requestBody, model)
               const prepared = await collectAttachments(messages, {

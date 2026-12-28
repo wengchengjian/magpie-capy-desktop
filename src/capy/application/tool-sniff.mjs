@@ -317,12 +317,65 @@ function finalSuffix(emitted, finalText) {
   return "";
 }
 
+function isToolCallsEnvelope(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.tool_calls));
+}
+
 export async function* sanitizeMessageUserStream(events) {
   const iterator = events[Symbol.asyncIterator]();
   let pending = "";
   let buffering = false;
   let emittedText = "";
   let messageUserSeen = false;
+  let reasoningPending = "";
+  let reasoningBuffering = false;
+  const processReasoning = function* (flushAll) {
+    for (;; ) {
+      if (!reasoningPending)
+        return;
+      if (reasoningBuffering) {
+        const end = objectEnd(reasoningPending);
+        if (end < 0) {
+          if (!flushAll)
+            return;
+          yield { type: "reasoning", text: reasoningPending };
+          reasoningPending = "";
+          reasoningBuffering = false;
+          return;
+        }
+        const objectText = reasoningPending.slice(0, end);
+        reasoningPending = reasoningPending.slice(end);
+        reasoningBuffering = false;
+        if (!isToolCallsEnvelope(tryJson(objectText)))
+          yield { type: "reasoning", text: objectText };
+        continue;
+      }
+      const match = ENVELOPE_START.exec(reasoningPending);
+      if (match) {
+        if (match.index > 0)
+          yield { type: "reasoning", text: reasoningPending.slice(0, match.index) };
+        reasoningPending = reasoningPending.slice(match.index);
+        reasoningBuffering = true;
+        continue;
+      }
+      const hold = partialEnvelopeStart(reasoningPending);
+      if (hold > 0) {
+        yield { type: "reasoning", text: reasoningPending.slice(0, hold) };
+        reasoningPending = reasoningPending.slice(hold);
+        return;
+      }
+      if (hold === 0) {
+        if (!flushAll)
+          return;
+        yield { type: "reasoning", text: reasoningPending };
+        reasoningPending = "";
+        return;
+      }
+      yield { type: "reasoning", text: reasoningPending };
+      reasoningPending = "";
+      return;
+    }
+  };
   const processPending = function* (flushAll) {
     for (;; ) {
       if (!pending)
@@ -394,14 +447,17 @@ export async function* sanitizeMessageUserStream(events) {
     for (;; ) {
       const step = await iterator.next();
       if (step.done) {
+        yield* processReasoning(true);
         yield* processPending(true);
         return;
       }
       const event = step.value;
       if (event.type === "reasoning") {
-        yield event;
+        reasoningPending += event.text;
+        yield* processReasoning(false);
         continue;
       }
+      yield* processReasoning(true);
       if (event.type === "delta" && event.fallback === true) {
         yield* processPending(true);
         yield event;

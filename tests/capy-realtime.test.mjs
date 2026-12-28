@@ -357,3 +357,41 @@ test("RealtimeClient：run-end waiting 产出 failed，aborted/cancelled 产出�
   assert.deepEqual(await emptyFirst, { value: { type: "done" }, done: false })
   assert.equal((await emptyIter.next()).done, true)
 })
+
+test("RealtimeClient：广告校验 provider-error 映射为 403 upstream_error（不触发 502 重试与 402 冷却）", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_ads" })
+  const first = iterator.next()
+  FakeWebSocket.instances[0].open()
+  FakeWebSocket.instances[0].message(delta("jam_ads", {
+    type: "llm-event",
+    event: {
+      type: "provider-error",
+      message: "Ads pay for this free model, and your app has not loaded them for your recent messages.",
+      code: "ads_required",
+    },
+  }))
+  const step = await first
+  assert.equal(step.value.type, "error")
+  assert.equal(step.value.error.kind, "upstream_error")
+  assert.equal(step.value.error.status, 403)
+  assert.equal((await iterator.next()).done, true)
+})
+
+test("RealtimeClient：多个内部 turn-start 之间的 reasoning 自动补换行分隔，不再粘连", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_multi_reason" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_multi_reason", { type: "llm-event", event: { type: "reasoning-delta", id: "r1", text: "Turn 1." } }))
+  ws.message(delta("jam_multi_reason", { type: "turn-start" }))
+  ws.message(delta("jam_multi_reason", { type: "llm-event", event: { type: "reasoning-delta", id: "r2", text: "Turn 2." } }))
+  ws.message(delta("jam_multi_reason", { type: "run-end", status: "done" }))
+  assert.deepEqual(await first, { value: { type: "reasoning", text: "Turn 1." }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "reasoning", text: "\n\nTurn 2." }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+  assert.equal((await iterator.next()).done, true)
+})

@@ -372,6 +372,21 @@ test("sanitizeMessageUserStream：客户端工具信封原样保留", async () =
   assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), envelope)
 })
 
+test("sanitizeMessageUserStream：过滤混入 reasoning 的 tool_calls JSON 信封（支持跨分片），保留普通思考与普通 JSON", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "Bash", arguments: { command: "git diff" } }] })
+  const half = Math.floor(envelope.length / 2)
+  const events = []
+  for await (const event of sanitizeMessageUserStream(eventsOf([
+    { type: "reasoning", text: "Let me run git diff.\n" + envelope.slice(0, half) },
+    { type: "reasoning", text: envelope.slice(half) + "\nNow check {\"ok\":true}" },
+    { type: "delta", text: envelope },
+    { type: "done" },
+  ]))) events.push(event)
+  const reasoning = events.filter((event) => event.type === "reasoning").map((event) => event.text).join("")
+  assert.equal(reasoning, "Let me run git diff.\n\nNow check {\"ok\":true}")
+  assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), envelope)
+})
+
 test("sanitizeMessageUserStream：fallback 文本原样透传并保留标记", async () => {
   const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "x" } }] })
   const events = []
@@ -1811,4 +1826,62 @@ test("createStreamLifecycle：controller.enqueue 抛异常时仍关闭迭代器�
   await lifecycle.abort(brokenController)
   assert.equal(returned, 1)
   assert.equal(finished, 1)
+})
+
+test("ChatUseCase：广告校验错误映射为 403 upstream_error、附带独立线程链接并触发 onAdsRequired", async () => {
+  const opened = []
+  const chat = new ChatUseCase({
+    app: {
+      async sessionJwt() { return "jwt" },
+      async createJam(_jwt, _orgId, input) { return { id: input.jamId, primaryMachine: { kind: "device" }, ask: null } },
+      async getJam() { return { id: "jam_01ADS", status: "failed", runStatus: "failed" } },
+      async getJamEvents() {
+        return [{
+          id: "evt_1",
+          kind: "error",
+          payload: {
+            code: "upstream_error",
+            message: "Ads pay for this free model, and your app has not loaded them for your recent messages.",
+          },
+        }]
+      },
+      async interruptJam() {},
+    },
+    publicApi: { async* streamThread() { throw new Error("should not fallback") } },
+    device: { async ensure() { return { id: "dev_1" } } },
+    ids: { ulid: () => "01ADS000000000000000000000", uuid: () => "uuid-1" },
+    clock: { now: () => 1_700_000_000_000 },
+    tools: new PromptToolBridge(),
+    toolsEnabled: false,
+    onAdsRequired: (info) => opened.push(info),
+    realtime: {
+      async* stream() {
+        yield { type: "failed" }
+      },
+    },
+  })
+  const events = []
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  for await (const event of chat.stream(session, {
+    model: "deepseek/deepseek-v4.1-flash-1214-ads",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "deepseek/deepseek-v4.1-flash-1214-ads" })) {
+    events.push(event)
+  }
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, "error")
+  assert.equal(events[0].error.kind, "upstream_error")
+  assert.equal(events[0].error.status, 403)
+  assert.match(events[0].error.message, /\n线程链接: https:\/\/capy\.ai\/thread\/jam_01ADS000000000000000000000$/)
+  assert.doesNotMatch(events[0].error.message, /\b(?:pay|payment|credit|quota)\b/i)
+  assert.equal(opened.length, 1)
+  assert.equal(opened[0].url, "https://capy.ai/thread/jam_01ADS000000000000000000000")
 })

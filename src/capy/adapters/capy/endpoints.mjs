@@ -3,6 +3,10 @@ import { desktopSecChUa, desktopUserAgent, FALLBACK_DESKTOP_VERSION, UA } from "
 
 export const CAPY_ORIGIN = "https://capy.ai";
 export const CAPY_SIGN_IN_URL = "https://capy.ai/sign-in";
+export function threadUrl(jamId) {
+  const id = String(jamId ?? "").trim();
+  return id ? `${CAPY_ORIGIN}/thread/${encodeURIComponent(id)}` : CAPY_ORIGIN;
+}
 export const CAPY_FAPI = "https://clerk.capy.ai";
 export const CAPY_APP = "https://api.capy.ai/app";
 export const CAPY_PUBLIC = "https://api.capy.ai/api/v1";
