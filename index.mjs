@@ -48,7 +48,7 @@ import { ToolBridgeHub } from "./src/capy/application/tool-bridge.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
-import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
+import { buildUsage, UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
 import { CapyError, isAuthError } from "./src/capy/domain/errors.mjs"
 import { normalizeWorkspace } from "./src/capy/domain/workspace.mjs"
@@ -76,7 +76,7 @@ import {
 } from "./src/capy/protocol/responses.mjs"
 
 const PROVIDER = "capy"
-const PROVIDER_NAME = "Capy Desktop 助手"
+const PROVIDER_NAME = "Capy 助手"
 const BASE = "https://api.capy.ai/api/v1"
 const SDK = "@ai-sdk/openai-compatible"
 const REFRESH_LEAD_MS = 24 * 3600_000
@@ -422,8 +422,15 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
 
   async function fetchUsage(auth) {
     const session = sessionOfAuth(auth)
-    const snapshot = await usage.load(session.accessToken)
-    if (snapshot.error) return { error: snapshot.error, windows: [] }
+    const [raw, catalogSnapshot] = await Promise.all([
+      usage.fetch(session.accessToken),
+      catalog.load(session.accessToken, undefined, session).catch(() => null),
+    ])
+    if (raw.error) return { error: raw.error, windows: [] }
+    const accountModels = catalogSnapshot && catalogSnapshot.source !== "fallback"
+      ? catalogSnapshot.models
+      : undefined
+    const snapshot = buildUsage(raw.usageData, raw.balance, { models: accountModels })
     const info = device.peek(session)
     return withDeviceWindow(snapshot, {
       connected: info.connected,

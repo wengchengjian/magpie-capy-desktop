@@ -574,8 +574,8 @@ test("buildUsage / withDeviceWindow：余额、Token、无头设备窗口，rese
   assert.equal(withDevice.windows.at(-1).used, 0)
   assert.match(withDevice.windows.at(-1).display, /已连接 · DESKTOP/)
   const disconnected = withDeviceWindow(remaining, { connected: false, name: "" })
-  assert.equal(disconnected.windows.at(-1).used, 100)
-  assert.match(disconnected.windows.at(-1).display, /未连接/)
+  assert.equal(disconnected.windows.at(-1).used, 0)
+  assert.match(disconnected.windows.at(-1).display, /待机/)
 })
 
 test("ChatUseCase：createJam 带 clientKey=requestId 与 clientId，SSE 归一化正常结束", async () => {

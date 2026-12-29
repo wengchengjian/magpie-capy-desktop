@@ -8,24 +8,29 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.25` |
+| 当前版本 | `0.3.26` |
 | provider id | `capy` |
-| 显示名 | `Capy Desktop 助手` |
+| 显示名 | `Capy 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.14.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
 
 ## 二、当前状态（2026-12-29）
 
 ```text
-功能分支    fix/anti-interruption
-版本        0.3.25
+功能分支    feat/quota-card-ux
+版本        0.3.26
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.14.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 53 个协议实现） |
-| `tests/` | 48 个 / 661 条（`node --test` 全过） |
+| `tests/` | 48 个 / 663 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
+
+0.3.26 本地验证
+
+- 663 项测试通过（较 0.3.25 新增 2 条额度卡片与路由权重回归测试 `tests/capy-ux.test.mjs`），覆盖纯免费广告账号 `Free (Ads)` / `used: 0` 展示、混合账号 `notModels`/`models` 窗口分离、余额字段别名、显示名缩短为 `Capy 助手`、精简 `Token`/`无头设备` 文案以及 `auth.usage()` 降级兜底不误判。
+- 插件检查（45/45）、文档检查（4/4）、错误码、UA、隐私扫描、评分卡与打包预演全过。
 
 0.3.25 本地验证
 

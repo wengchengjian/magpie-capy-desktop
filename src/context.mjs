@@ -7,7 +7,7 @@
 export const PROVIDER = "capy"
 
 /** 卡片上显示的供应商名：必须 <中文> <English>，英文照抄厂商官方品牌写法 */
-export const PROVIDER_NAME = "Capy Desktop 助手"
+export const PROVIDER_NAME = "Capy 助手"
 
 /** 上游 API 基址 */
 export const BASE = "https://api.capy.ai/api/v1"
