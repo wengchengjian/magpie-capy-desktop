@@ -1,6 +1,6 @@
 {
   "package": "magpie-capy-desktop",
-  "name": "Capy Desktop 助手",
+  "name": "Capy 助手",
   "providers": ["capy"],
   "summary": {
     "en": "Sign in to Capy AI and use its models in magpie with desktop-aligned protocol headers, headless device tunnel, native SSE, OpenAI Responses API, conversation thread reuse, and image/PDF attachments.",

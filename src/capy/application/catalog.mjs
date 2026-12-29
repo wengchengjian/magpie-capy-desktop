@@ -109,7 +109,8 @@ export class CatalogUseCase {
     const desktopItems = await this.loadDesktopItems(session, signal);
     if (desktopItems) {
       const snapshot = {
-        models: this.describe(desktopItems)
+        models: this.describe(desktopItems),
+        source: "desktop",
       };
       this.rememberDesktop(cacheKey, snapshot);
       return { snapshot, degraded: false };
@@ -122,6 +123,7 @@ export class CatalogUseCase {
       return {
         snapshot: {
           models: this.describe(live.items),
+          source: "public",
           ...live.default ? { default: live.default } : {}
         },
         degraded: expectsDesktop,
@@ -134,7 +136,8 @@ export class CatalogUseCase {
       }
       return {
         snapshot: {
-          models: this.describe(this.options.fallback)
+          models: this.describe(this.options.fallback),
+          source: "fallback",
         },
         degraded: true,
       };

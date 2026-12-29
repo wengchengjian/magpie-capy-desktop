@@ -10,8 +10,8 @@ export class UsageUseCase {
     this.options = options;
   }
 
-  async load(apiKey, signal) {
-    const key = `usage:${await keyHash(apiKey)}`;
+  async fetch(apiKey, signal) {
+    const key = `usage-raw:${await keyHash(apiKey)}`;
     const hit = this.options.cache?.get(key);
     if (hit)
       return hit;
@@ -20,17 +20,23 @@ export class UsageUseCase {
         this.options.publicApi.usage(apiKey, signal),
         this.options.publicApi.balance(apiKey, signal)
       ]);
-      const snapshot = buildUsage(usageData, balance);
-      this.options.cache?.set(key, snapshot, this.options.cacheTtlMs ?? DEFAULT_TTL_MS);
-      return snapshot;
+      const raw = { usageData, balance };
+      this.options.cache?.set(key, raw, this.options.cacheTtlMs ?? DEFAULT_TTL_MS);
+      return raw;
     } catch (error) {
       if (isAuthError(error))
         throw error;
       return {
-        windows: [],
         error: error instanceof Error ? error.message : String(error)
       };
     }
+  }
+
+  async load(apiKey, signal, options = {}) {
+    const raw = await this.fetch(apiKey, signal);
+    if (raw.error)
+      return { windows: [], error: raw.error };
+    return buildUsage(raw.usageData, raw.balance, options);
   }
 }
 
@@ -41,41 +47,92 @@ function finiteNumber(value) {
   return Number.isFinite(n) ? n : null;
 }
 
-export function buildUsage(usageData, balance) {
+export function buildUsage(usageData, balance, options = {}) {
   const data = usageData && typeof usageData === "object" ? usageData : {};
   const wallet = balance && typeof balance === "object" ? balance : {};
   const windows = [];
   const currency = String(wallet.currency ?? "USD").toUpperCase();
   const unlimited = wallet.unlimited === true;
-  const remainingDollars = finiteNumber(wallet.remainingDollars);
-  const remainingCents = finiteNumber(wallet.remainingCents);
+  const remainingDollars = finiteNumber(
+    wallet.remainingDollars ?? wallet.balanceDollars ?? wallet.availableDollars ?? wallet.creditsDollars
+  );
+  const remainingCents = finiteNumber(
+    wallet.remainingCents ?? wallet.balanceCents ?? wallet.availableCents ?? wallet.creditsCents
+  );
   const remaining = remainingDollars !== null ? remainingDollars : remainingCents !== null ? remainingCents / 100 : null;
   const hasRemaining = remaining !== null;
-  const limitDollars = finiteNumber(wallet.limitDollars ?? wallet.totalDollars ?? wallet.monthlyLimitDollars);
-  const usedDollars = finiteNumber(wallet.usedDollars ?? wallet.spentDollars);
+  const limitDollars = finiteNumber(
+    wallet.limitDollars ?? wallet.totalDollars ?? wallet.monthlyLimitDollars ?? wallet.creditLimitDollars
+  );
+  const usedDollars = finiteNumber(wallet.usedDollars ?? wallet.spentDollars ?? wallet.consumedDollars);
   const totalDollars = limitDollars !== null && limitDollars > 0
     ? limitDollars
     : hasRemaining && usedDollars !== null && usedDollars >= 0 && usedDollars + remaining > 0
       ? usedDollars + remaining
       : null;
   const resetsAt = isoOf(wallet.periodEnd);
+  const modelList = Array.isArray(options?.models)
+    ? options.models.filter((item) => item && typeof item.id === "string" && item.id)
+    : [];
+  const freeModelIds = modelList.filter((item) => item.free === true).map((item) => item.id);
+  const hasFreeModels = freeModelIds.length > 0;
+  const allFreeModels = modelList.length > 0 && freeModelIds.length === modelList.length;
+  let plan = "";
+
   if (unlimited) {
+    plan = "Unlimited";
     windows.push(usageWindow({ name: "余额", used: 0, display: "无限额度", unit: currency }));
-  } else if (hasRemaining) {
+  } else if (hasRemaining && remaining > 0) {
     const usedPct = totalDollars !== null
       ? Math.max(0, Math.min(100, Math.round(((totalDollars - remaining) / totalDollars) * 100)))
-      : remaining > 0 ? 0 : 100;
-    const display = remaining <= 0
-      ? "余额已用尽"
-      : totalDollars !== null
-        ? `${money(remaining, currency)} / ${money(totalDollars, currency)} 可用`
-        : `${money(remaining, currency)} 可用`;
+      : 0;
+    const display = totalDollars !== null
+      ? `${money(remaining, currency)} / ${money(totalDollars, currency)} 可用`
+      : `${money(remaining, currency)} 可用`;
     windows.push(usageWindow({
       name: "余额",
       used: usedPct,
       display,
       unit: currency,
       ...resetsAt ? { resetsAt } : {}
+    }));
+  } else if (allFreeModels) {
+    plan = "Free (Ads)";
+    windows.push(usageWindow({
+      name: "免费模型",
+      used: 0,
+      display: "广告模型可用"
+    }));
+  } else if (hasRemaining) {
+    windows.push(usageWindow({
+      name: "余额",
+      used: 100,
+      display: "余额已用尽",
+      unit: currency,
+      ...hasFreeModels ? { notModels: freeModelIds } : {},
+      ...resetsAt ? { resetsAt } : {}
+    }));
+    if (hasFreeModels) {
+      windows.push(usageWindow({
+        name: "免费模型",
+        used: 0,
+        display: "广告模型可用",
+        models: freeModelIds
+      }));
+    }
+  } else if (hasFreeModels) {
+    windows.push(usageWindow({
+      name: "余额",
+      used: 100,
+      display: "无付费余额",
+      notModels: freeModelIds,
+      ...resetsAt ? { resetsAt } : {}
+    }));
+    windows.push(usageWindow({
+      name: "免费模型",
+      used: 0,
+      display: "广告模型可用",
+      models: freeModelIds
     }));
   } else {
     windows.push(usageWindow({
@@ -91,7 +148,7 @@ export function buildUsage(usageData, balance) {
   }
   return buildUsageShape({
     windows,
-    ...unlimited ? { plan: "Unlimited" } : {},
+    ...plan ? { plan } : {},
     ...hasRemaining ? { balance: money(remaining, currency) } : {}
   });
 }
@@ -99,9 +156,11 @@ export function buildUsage(usageData, balance) {
 export function withDeviceWindow(snapshot, device) {
   const deviceWindow = usageWindow({
     name: "无头设备",
-    used: device.connected ? 0 : 100,
+    used: 0,
     aside: true,
-    display: device.connected ? `已连接${device.name ? ` · ${device.name}` : ""}` : "未连接（点击对话后自动连接）"
+    display: device.connected
+      ? device.name ? `已连接 · ${device.name}` : "已连接"
+      : "待机 · 对话时自动连接"
   });
   return buildUsageShape({
     ...snapshot,
@@ -135,7 +194,7 @@ function tokensText(tokens) {
       return `${(value / 1000).toFixed(1)}k`;
     return String(value);
   };
-  return `输入 ${compact(input)} / 输出 ${compact(output)} tokens`;
+  return `输入 ${compact(input)} / 输出 ${compact(output)}`;
 }
 
 function isoOf(value) {

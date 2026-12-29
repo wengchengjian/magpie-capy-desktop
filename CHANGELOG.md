@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.26 — 2026-12-29
+
+**优化额度卡片展示与路由权重：消除免费广告账号「已用 100% · 几乎用尽 / 余额未知」误报，缩短显示名避免顶行截断**
+
+- 修复免费广告账号额度卡片误报「已用 100% · 几乎用尽 / 余额未知」及路由沉底问题：`CatalogUseCase` 区分真实账号目录与静态兜底表，`auth.usage()` 并行结合账号实时目录——纯免费广告账号改为 `plan: "Free (Ads)"` 与 `免费模型`（`used: 0`、`广告模型可用`）；混合账号在余额耗尽或未知时通过 `notModels`/`models` 分离付费余额窗口与免费广告窗口；同时兼容 `balanceDollars`/`availableDollars`/`creditsDollars` 及 `*Cents` 字段别名。
+- 缩短供应商显示名：`Capy Desktop 助手` → `Capy 助手`（同步更新 `index.mjs`、`src/context.mjs`、`package.json`、`registry-entry.json`、`README.md`、`MAINTENANCE.md`），避免在 Magpie 路由卡片顶行与长模型 ID 一起把账号名挤成单字截断。
+- 精简卡片行文案：`Token` 行去掉末尾重复的 `tokens`（显示 `输入 4.12B / 输出 11.3M`，保留 `unit: "tokens"`）；`无头设备` 未连接文案精简为 `待机 · 对话时自动连接`（`used: 0`、`aside: true`）。
+- 扩充 `tests/capy-ux.test.mjs`（新增 2 条，共 663 条），覆盖纯免费广告账号、混合账号 `models`/`notModels` 窗口分离、余额字段别名及 `auth.usage()` 端到端集成（含降级兜底不误判）。
+
 ## 0.3.25 — 2026-12-29
 
 **抗中途断链加固：修复长流 JWT 续期命中缓存、工具等待触发 90s 空闲断链、单次心跳抖动熔断与设备隧道断线不重连**
