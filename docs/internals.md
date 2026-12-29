@@ -185,7 +185,7 @@
   - `delta.type === "llm-event"`：`event.type === "text-delta"` 产出正文；`reasoning-delta` 产出思考（OpenAI 流里写成 `delta.reasoning_content`）；`message_user` 的 `tool-input-delta` 在 `state: "final"` 出现后提前补齐文本，`tool-call` 再用 `input.text` 去重补齐（`input` 兼容对象或 JSON 字符串）；非 `message_user` 的 `tool-input-start`/`tool-call` 标记原生工具待处理并产出 `native_tool`（`{ name, input }`），此时 `turn-end settled` 不会触发 1.5 秒 settle，而是等下一轮 `turn-start`/`run-start` 或 30 秒兜底；`provider-error` 映射为 `CapyError` 并结束。
   - `delta.type === "run-end"`：`done`/`idle` 正常结束；`failed` 触发 `jamFailure` 读取线程详情与事件。
   - `delta.type === "turn-end"`：`settled` 在 `settleMs`（默认 1500ms）后结束；`aborted` 报错。
-- 心跳与空闲超时：15 秒 `ping`，10 秒内未收到 `pong` 判定不可用；90 秒无任何该线程事件时按空闲超时（504 `upstream_timeout`）断开连接且不触发通道退避；JWT 过期前 5 秒通过 `refreshToken` 续期并重发 `auth`。
+- 心跳与空闲超时：15 秒 `ping`，10 秒内未收到 `pong` 判定不可用；90 秒无进展事件（文本/思考/工具流/回合切换等，不含 `provider-status`/`tool-activity`）时按空闲超时（504 `upstream_timeout`）断开连接且不触发通道退避；JWT 过期前 5 秒通过 `refreshToken` 续期并重发 `auth`。
 - 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时、空闲超时）或未产出文本就 `done` 时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。传输层连接失败按账号退避 60 秒，4001/4003 认证关闭不触发退避。
 - 流式与首字延迟：带工具嗅探时 `reasoning` 事件立即产出，不再等正文或工具判定；非工具 JSON 文本在首键不是 `tool_calls` 时立即透传；工具调用在 reasoning 之后以 `tool` 事件进入同一 SSE 流（Chat Completions 发 `tool_calls`，Responses 发 `function_call` 输出项）。整轮只有 `reasoning`、随后收到 `empty reply`（或 `done`/`failed`）时，把已累计的思考文本作为 `delta`（带 `fallback: true`）回落输出，工具嗅探与 `message_user` 清洗不会把它误判成工具信封；已有正文或工具调用时不触发；错误回落时线程标记 `needsProbe`，下次复用前先探测。收到 `native_tool` 时不触发思考回落：设备工具由 hold/settle 工具桥挂起并转成客户端 `tool` 事件，同一 jam 续轮；`execute` 忽略外层调用、由其内部设备调用触发 hold；非设备工具延迟 150ms 回退转换并遵守 `tool_choice`，连续 5 次原生工具调用则中止当前轮次并报错，保留线程映射并标记 `needsProbe`，重试复用同一线程。SSE 响应带 `cache-control: no-cache, no-transform` 与 `x-accel-buffering: no`。新建线程时 realtime 连接与 `getJam` 检查并行启动；登录/模型列表时后台预热模型目录。取消路径：请求中止或响应流取消时调用 `chat.cancel` / `interruptJam`；`chat.stream` 收尾使用独立的 5 秒超时信号，不复用已中止的 `run.signal`；线程创建后若 `run.signal.aborted` 为真会立即 `interrupt` 并抛出 `AbortError`；`onThread` 记住取消标记，覆盖 `createJam` 返回前已取消的竞态。
 - 开关：`MAGPIE_CAPY_REALTIME=0` 或构造参数 `realtime: false` 可关闭 realtime，直接走公共 SSE。
@@ -266,7 +266,7 @@
 - 预签名上传：独立 guarded fetch，https:443、0 重定向、60 秒超时、跳过 DNS 检查（预签名 URL 由 Capy 返回）。
 - 代理：读取 `MAGPIE_CAPY_PROXY`、`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 与 Windows 系统代理；Bun 用 `proxy` 选项，Node 动态加载 `undici` ProxyAgent；默认 fail-closed，只有 `MAGPIE_CAPY_PROXY_FALLBACK=direct` 才允许直连兜底；日志只打印 `scheme://host:port`。
 - 脱敏：`capydc_`、`capyd_`、`capy_`、Bearer、cookie、`__client`、`__session`、JWT、URL userinfo、预签名参数；日志字段名像 secret 的整字段替换为 `[redacted]`。
-- 请求体上限 2MB；流式错误帧带 `code` 与 `status`；流在完成前中断不会被包装成成功。
+- 请求体上限 32MB；流式错误帧带 `code` 与 `status`；流在完成前中断不会被包装成成功。
 
 ## 9. 环境变量
 
@@ -291,6 +291,7 @@
 | `MAGPIE_CAPY_WORKTREE_BASE` | 无头设备 worktree 根目录 |
 | `MAGPIE_CAPY_BROWSER` | 浏览器登录使用的浏览器可执行文件 |
 | `MAGPIE_CAPY_BASH` | `bash` 机器工具使用的 shell |
+| `MAGPIE_CAPY_OPEN_ON_ADS` | `1`/`true`/`on` 时在免费广告模型触发广告拦截后自动用系统默认浏览器打开当前线程页（也可在插件选项 `open-on-ads` 实时开关） |
 
 ## 10. 参考源
 

@@ -1,12 +1,13 @@
 import { accountKey } from "../domain/account.mjs";
 import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT, textOfContent } from "../domain/chat.mjs";
-import { CapyError, isAccountSuspended, isAuthError } from "../domain/errors.mjs";
+import { CapyError, isAccountSuspended, isAdsGateError, isAdsGateMatch, isAuthError } from "../domain/errors.mjs";
 import { threadUrl } from "../adapters/capy/endpoints.mjs";
 import { DeviceUseCase } from "./device.mjs";
 import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
 import { SharedInflight } from "./shared-inflight.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
 import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, rewriteCapyTools } from "./tool-bridge.mjs";
+import { stripToolCallsEnvelopes } from "./tool-sniff.mjs";
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
 const STALE_PROBE_MS = 90_000;
@@ -283,6 +284,21 @@ export class ChatUseCase {
               && candidate.targetKey === targetKey
               && (run.deltaInput || exactDuplicate || (request.messages.length > candidate.sentCount
                 && hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash));
+            const resetUnreusable = () => {
+              if (deltaConversation) {
+                this.options.conversations.drop(key);
+                reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
+                release({ touch: false });
+                release = () => {};
+                acquired = null;
+              } else if (typeof this.options.conversations.resetLocked === "function") {
+                acquired = this.options.conversations.resetLocked(key, candidate);
+                release = acquired.release;
+                startGeneration = acquired.entry?.generation ?? 0;
+              } else {
+                this.options.conversations.drop(key);
+              }
+            };
             if (valid) {
               let alive = true;
               const pendingToolResults = matchedToolResultsOf(request.messages, candidate.jamId);
@@ -334,31 +350,11 @@ export class ChatUseCase {
                 release({ touch: false });
                 release = () => {};
                 acquired = null;
-              } else if (deltaConversation) {
-                this.options.conversations.drop(key);
-                reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
-                release({ touch: false });
-                release = () => {};
-                acquired = null;
-              } else if (typeof this.options.conversations.resetLocked === "function") {
-                acquired = this.options.conversations.resetLocked(key, candidate);
-                release = acquired.release;
-                startGeneration = acquired.entry?.generation ?? 0;
               } else {
-                this.options.conversations.drop(key);
+                resetUnreusable();
               }
-            } else if (deltaConversation) {
-              this.options.conversations.drop(key);
-              reuseFailure = new CapyError("invalid_request", "conversation 对应的线程当前不可复用，请重发完整对话历史");
-              release({ touch: false });
-              release = () => {};
-              acquired = null;
-            } else if (typeof this.options.conversations.resetLocked === "function") {
-              acquired = this.options.conversations.resetLocked(key, candidate);
-              release = acquired.release;
-              startGeneration = acquired.entry?.generation ?? 0;
             } else {
-              this.options.conversations.drop(key);
+              resetUnreusable();
             }
           }
         }
@@ -407,9 +403,6 @@ export class ChatUseCase {
       }
       const now = this.options.clock.now();
       const sentCountNow = request.messages.length;
-      const prefixHashNow = hashMessages(request.messages);
-      const errorSentCount = Math.max(0, request.messages.length - 1);
-      const errorPrefixHash = hashMessages(request.messages.slice(0, errorSentCount));
       const needsProbe = keepForTool || keepForError ? true : run.toolCallDetected === true || run.needsProbe === true;
       const interruptPending = keepForError ? interruptFailed : false;
       let boundEntry = null;
@@ -426,7 +419,7 @@ export class ChatUseCase {
           patch.busyProbes = 0;
         if (keepForTool || (!keepForError && !run.reuseEntry && !run.deltaInput)) {
           patch.sentCount = sentCountNow;
-          patch.prefixHash = prefixHashNow;
+          patch.prefixHash = hashMessages(request.messages);
         }
         if (key && this.options.conversations?.bindIfCurrent(key, entry, patch))
           boundEntry = entry;
@@ -439,6 +432,7 @@ export class ChatUseCase {
         if (bindKey && this.options.conversations) {
           const current = this.options.conversations.get(bindKey);
           if (!current || current.generation <= startGeneration) {
+            const errorSentCount = Math.max(0, request.messages.length - 1);
             const patch = {
               jamId: thread.id,
               accountKey: account,
@@ -448,7 +442,9 @@ export class ChatUseCase {
               target,
               useHeadless,
               sentCount: keepForError ? errorSentCount : sentCountNow,
-              prefixHash: keepForError ? errorPrefixHash : prefixHashNow,
+              prefixHash: keepForError
+                ? hashMessages(request.messages.slice(0, errorSentCount))
+                : hashMessages(request.messages),
               toolHash,
               needsProbe,
               heldTool: keepForTool,
@@ -784,9 +780,14 @@ export class ChatUseCase {
             interruptFailed = true;
           return ok;
         };
+        let fallbackReasoningText = "";
         const promoteReasoning = () => {
           if (nativeToolSeen || emittedText || !reasoningText)
             return false;
+          const cleaned = stripToolCallsEnvelopes(reasoningText).trim();
+          if (!cleaned)
+            return false;
+          fallbackReasoningText = cleaned;
           emittedText = true;
           return true;
         };
@@ -795,7 +796,7 @@ export class ChatUseCase {
             run.needsProbe = true;
           completedNormally = true;
           finalizeThread();
-          yield { type: "delta", text: reasoningText, fallback: true };
+          yield { type: "delta", text: fallbackReasoningText || reasoningText, fallback: true };
           yield { type: "done" };
         };
         const fallbackTimers = new Set();
@@ -1022,8 +1023,13 @@ export class ChatUseCase {
       }
       const normalizer = new PublicSseNormalizer;
       for await (const frame of this.options.publicApi.streamThread(session.accessToken, thread.id, run.signal)) {
-        for (const event of normalizer.push(frame))
+        for (const event of normalizer.push(frame)) {
+          if (event.type === "error") {
+            yield* finishWithError(event.error);
+            return;
+          }
           yield event;
+        }
         if (normalizer.completed)
           break;
       }
@@ -1039,11 +1045,13 @@ export class ChatUseCase {
         if (event.type === "done") {
           completedNormally = true;
           finalizeThread();
+          yield event;
         } else if (event.type === "error") {
-          await ensureInterrupted();
-          finalizeOnError();
+          yield* finishWithError(event.error);
+          return;
+        } else {
+          yield event;
         }
-        yield event;
       }
     } catch (error) {
       if (error instanceof CapyError) {
@@ -1116,7 +1124,7 @@ export class ChatUseCase {
           await new Promise((resolve) => setTimeout(resolve, 200));
           continue;
         }
-        if (isAccountSuspended(error) || isAuthError(error) || (error instanceof CapyError && (error.status === 403 || error.status === 429)))
+        if (isAccountSuspended(error) || isAuthError(error) || (error instanceof CapyError && (error.kind === "insufficient_quota" || error.status === 402 || error.status === 403 || error.status === 429)))
           throw error;
         lastProbeError = true;
         if (attempt < limit - 1) {
@@ -1266,20 +1274,13 @@ function mapJamError(code, message) {
     return new CapyError("upstream_error", message, { status: 403, detail: code });
   if (code === "rate_limited")
     return new CapyError("rate_limited", message, { detail: code });
-  if (/ads[_-]?(?:required|blocked|limit|gate)/iu.test(code) || /ads pay for this free model/iu.test(String(message ?? "")))
+  if (isAdsGateMatch(code, message))
     return new CapyError("upstream_error", message, { status: 403, detail: code || "ads_required" });
   if (/quota|credit/iu.test(code))
     return new CapyError("insufficient_quota", message, { detail: code });
   if (/ModelSelection/iu.test(code))
     return new CapyError("model_not_found", message, { detail: code });
   return new CapyError("upstream_error", message, { detail: code });
-}
-function isAdsGateError(error) {
-  if (!error)
-    return false;
-  const detail = typeof error.detail === "string" ? error.detail : "";
-  const message = typeof error.message === "string" ? error.message : "";
-  return /ads[_-]?(?:required|blocked|limit|gate)/iu.test(detail) || /ads pay for this free model/iu.test(message);
 }
 function enhanceAdsError(error, jamId, onAdsRequired) {
   if (!isAdsGateError(error))

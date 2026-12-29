@@ -1,13 +1,16 @@
 import os from "node:os";
 import { accountKey } from "../domain/account.mjs";
 import { detectGitRepo, matchProject, matchWorkspaceRoot } from "../domain/workspace.mjs";
+import { SharedInflight } from "./shared-inflight.mjs";
 
 const CACHE_TTL_MS = 60_000;
+const MAX_CACHE_ENTRIES = 128;
 
 export class WorkspaceResolver {
   app;
   clock;
   cache = new Map;
+  inflight = new SharedInflight();
   constructor(options) {
     this.app = options.app;
     this.clock = options.clock;
@@ -15,28 +18,43 @@ export class WorkspaceResolver {
   now() {
     return this.clock?.now?.() ?? Date.now();
   }
+  remember(key, value) {
+    this.cache.delete(key);
+    while (this.cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined)
+        break;
+      this.cache.delete(oldest);
+    }
+    this.cache.set(key, value);
+  }
   async load(session, jwt, signal) {
     const key = accountKey(session);
-    const now = this.now();
     const hit = this.cache.get(key);
-    if (hit && hit.expiresAt > now)
+    if (hit && hit.expiresAt > this.now())
       return hit;
-    const [projects, devices] = await Promise.all([
-      typeof this.app.listProjects === "function"
-        ? this.app.listProjects(jwt, session.orgId, signal, session.clientId).catch(() => null)
-        : Promise.resolve(null),
-      typeof this.app.listDeviceWorkspaces === "function"
-        ? this.app.listDeviceWorkspaces(jwt, session.orgId, signal, session.clientId).catch(() => null)
-        : Promise.resolve(null),
-    ]);
-    const failed = projects === null && devices === null;
-    const value = {
-      expiresAt: now + (failed ? 5000 : CACHE_TTL_MS),
-      projects: projects ?? hit?.projects ?? [],
-      devices: devices ?? hit?.devices ?? [],
-    };
-    this.cache.set(key, value);
-    return value;
+    return await this.inflight.run(key, async (sharedSignal) => {
+      const current = this.cache.get(key);
+      const now = this.now();
+      if (current && current.expiresAt > now)
+        return current;
+      const [projects, devices] = await Promise.all([
+        typeof this.app.listProjects === "function"
+          ? this.app.listProjects(jwt, session.orgId, sharedSignal, session.clientId).catch(() => null)
+          : Promise.resolve(null),
+        typeof this.app.listDeviceWorkspaces === "function"
+          ? this.app.listDeviceWorkspaces(jwt, session.orgId, sharedSignal, session.clientId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const failed = projects === null && devices === null;
+      const value = {
+        expiresAt: this.now() + (failed ? 5000 : CACHE_TTL_MS),
+        projects: projects ?? current?.projects ?? [],
+        devices: devices ?? current?.devices ?? [],
+      };
+      this.remember(key, value);
+      return value;
+    }, signal);
   }
   async resolve(session, jwt, workDir, signal, options = {}) {
     if (typeof workDir !== "string" || !workDir.trim())

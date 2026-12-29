@@ -1,4 +1,4 @@
-import { CapyError } from "../domain/errors.mjs";
+import { CapyError, isAdsGateMatch } from "../domain/errors.mjs";
 
 export class PublicSseNormalizer {
   partial = new Map;
@@ -150,6 +150,9 @@ function mapStreamError(code, message) {
   }
   if (code === "rate_limited") {
     return new CapyError("rate_limited", message, { detail: code });
+  }
+  if (isAdsGateMatch(code, message)) {
+    return new CapyError("upstream_error", message, { status: 403, detail: code || "ads_required" });
   }
   return new CapyError("upstream_error", message, { detail: code });
 }
