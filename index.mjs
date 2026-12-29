@@ -316,9 +316,14 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   }))
   const publicApi = new CapyPublicClient(fetchImpl)
   const realtimeEnabled = _options?.realtime !== false && String(process.env.MAGPIE_CAPY_REALTIME ?? "1").trim().toLowerCase() !== "0"
+  const realtimeIdleMs = Number(process.env.MAGPIE_CAPY_REALTIME_IDLE_MS)
   const prewarmDevice = _options?.prewarmDevice !== false && String(process.env.MAGPIE_CAPY_PREWARM_DEVICE ?? "1").trim().toLowerCase() !== "0"
   const prewarmAbort = new AbortController()
-  const realtime = realtimeEnabled ? new RealtimeClient() : undefined
+  const realtime = realtimeEnabled
+    ? new RealtimeClient({
+      ...Number.isFinite(realtimeIdleMs) && realtimeIdleMs >= 5000 ? { idleTimeoutMs: realtimeIdleMs } : {},
+    })
+    : undefined
   const reuseFlag = String(process.env.MAGPIE_CAPY_THREAD_REUSE ?? "1").trim().toLowerCase()
   const reuseEnabled = reuseFlag !== "0" && reuseFlag !== "false" && reuseFlag !== "off"
   const persistFlag = String(process.env.MAGPIE_CAPY_THREAD_PERSIST ?? "1").trim().toLowerCase()

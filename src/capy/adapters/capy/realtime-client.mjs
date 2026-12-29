@@ -9,7 +9,9 @@ const CONNECT_TIMEOUT_MS = 5000;
 const PING_INTERVAL_MS = 15000;
 const PONG_TIMEOUT_MS = 10000;
 const SETTLE_MS = 1500;
+const DEFAULT_NATIVE_TOOL_SETTLE_MS = 90000;
 const AUTH_RENEW_FALLBACK_MS = 45000;
+const DEFAULT_MAX_MISSED_PONGS = 2;
 const UNAVAILABLE_BACKOFF_MS = 60000;
 export const DEFAULT_REALTIME_IDLE_MS = 90000;
 
@@ -193,6 +195,7 @@ export class RealtimeClient {
   connectTimeoutMs;
   pingIntervalMs;
   pongTimeoutMs;
+  maxMissedPongs;
   settleMs;
   nativeToolSettleMs;
   idleTimeoutMs;
@@ -202,10 +205,11 @@ export class RealtimeClient {
     this.WebSocketImpl = options.WebSocketImpl ?? globalThis.WebSocket;
     this.url = options.url ?? CAPY_REALTIME;
     this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS);
-    this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? PING_INTERVAL_MS);
-    this.pongTimeoutMs = Math.max(100, options.pongTimeoutMs ?? PONG_TIMEOUT_MS);
+    this.pingIntervalMs = Math.max(10, options.pingIntervalMs ?? PING_INTERVAL_MS);
+    this.pongTimeoutMs = Math.max(10, options.pongTimeoutMs ?? PONG_TIMEOUT_MS);
+    this.maxMissedPongs = Math.max(1, Math.trunc(options.maxMissedPongs ?? DEFAULT_MAX_MISSED_PONGS));
     this.settleMs = Math.max(1, options.settleMs ?? SETTLE_MS);
-    this.nativeToolSettleMs = Math.max(1, options.nativeToolSettleMs ?? 30000);
+    this.nativeToolSettleMs = Math.max(1, options.nativeToolSettleMs ?? DEFAULT_NATIVE_TOOL_SETTLE_MS);
     this.idleTimeoutMs = Math.max(1, options.idleTimeoutMs ?? DEFAULT_REALTIME_IDLE_MS);
   }
 
@@ -234,7 +238,7 @@ export class RealtimeClient {
   }
 
   async* stream(options) {
-    const { token, refreshToken, jamId, signal, onSubscribed } = options;
+    const { token, refreshToken, jamId, signal, onSubscribed, isIdlePaused } = options;
     const accountKey = typeof options.accountKey === "string" ? options.accountKey.trim() : "";
     const scopes = Array.isArray(options.scopes)
       ? [...new Set(options.scopes.filter((scope) => typeof scope === "string" && scope.trim()).map((scope) => scope.trim()))]
@@ -281,6 +285,7 @@ export class RealtimeClient {
     let connectTimer = null;
     let pingTimer = null;
     let pongTimer = null;
+    let missedPongs = 0;
     let authTimer = null;
     let settleTimer = null;
     let idleTimer = null;
@@ -397,6 +402,12 @@ export class RealtimeClient {
         idleTimer = null;
         if (closed)
           return;
+        try {
+          if (typeof isIdlePaused === "function" && isIdlePaused()) {
+            resetIdleTimer();
+            return;
+          }
+        } catch {}
         fail(new CapyError("upstream_timeout", `Capy 实时流超过 ${Math.round(this.idleTimeoutMs / 1000)}s 没有数据，已断开`));
         closeSocket();
       }, this.idleTimeoutMs);
@@ -419,7 +430,7 @@ export class RealtimeClient {
       }, delay);
       settleTimer.unref?.();
     };
-    const scheduleAuth = (currentToken) => {
+    const scheduleAuth = (currentToken, retryFast = false) => {
       if (authTimer !== null) {
         clearTimeout(authTimer);
         authTimer = null;
@@ -427,9 +438,12 @@ export class RealtimeClient {
       if (closed)
         return;
       const exp = jwtExpMs(currentToken);
-      const delay = exp > 0
-        ? Math.max(10000, exp - Date.now() - 5000)
-        : AUTH_RENEW_FALLBACK_MS;
+      const remaining = exp > 0 ? exp - Date.now() - 5000 : AUTH_RENEW_FALLBACK_MS;
+      const delay = retryFast
+        ? Math.max(1000, Math.min(3000, remaining > 0 ? remaining : 3000))
+        : exp > 0
+          ? Math.max(3000, remaining)
+          : AUTH_RENEW_FALLBACK_MS;
       authTimer = setTimeout(async () => {
         authTimer = null;
         if (closed)
@@ -441,30 +455,46 @@ export class RealtimeClient {
           if (nextToken && nextToken !== lastToken) {
             lastToken = nextToken;
             send({ type: "auth", token: nextToken });
+            scheduleAuth(lastToken, false);
+            return;
           }
-          scheduleAuth(lastToken);
+          const nearExpiry = exp > 0 && exp - Date.now() < 15000;
+          scheduleAuth(lastToken, nearExpiry);
         } catch {
-          scheduleAuth(lastToken);
+          scheduleAuth(lastToken, true);
         }
       }, delay);
       authTimer.unref?.();
+    };
+    const sendPingWithTimeout = () => {
+      if (closed || pongTimer !== null)
+        return;
+      if (!send({ type: "ping", sentAt: Date.now() })) {
+        this.noteUnavailable(accountKey);
+        fail(new RealtimeUnavailableError("Capy 实时连接心跳发送失败"));
+        closeSocket();
+        return;
+      }
+      pongTimer = setTimeout(() => {
+        pongTimer = null;
+        if (closed)
+          return;
+        missedPongs += 1;
+        if (missedPongs < this.maxMissedPongs) {
+          sendPingWithTimeout();
+          return;
+        }
+        this.noteUnavailable(accountKey);
+        fail(new RealtimeUnavailableError("Capy 实时连接心跳超时"));
+        closeSocket();
+      }, this.pongTimeoutMs);
+      pongTimer.unref?.();
     };
     const startHeartbeat = () => {
       if (pingTimer !== null)
         return;
       pingTimer = setInterval(() => {
-        if (closed || pongTimer !== null)
-          return;
-        send({ type: "ping", sentAt: Date.now() });
-        pongTimer = setTimeout(() => {
-          pongTimer = null;
-          if (closed)
-            return;
-          this.noteUnavailable(accountKey);
-          fail(new RealtimeUnavailableError("Capy 实时连接心跳超时"));
-          closeSocket();
-        }, this.pongTimeoutMs);
-        pongTimer.unref?.();
+        sendPingWithTimeout();
       }, this.pingIntervalMs);
       pingTimer.unref?.();
     };
@@ -692,6 +722,11 @@ export class RealtimeClient {
     ws.addEventListener("message", (event) => {
       if (closed)
         return;
+      missedPongs = 0;
+      if (pongTimer !== null) {
+        clearTimeout(pongTimer);
+        pongTimer = null;
+      }
       handleMessage(decodeMessage(event.data));
     });
     ws.addEventListener("close", (event) => {

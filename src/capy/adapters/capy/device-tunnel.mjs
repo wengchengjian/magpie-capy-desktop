@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { accountKey } from "../../domain/account.mjs";
 import { CapyError, accountSuspendedError, isAccountSuspended } from "../../domain/errors.mjs";
-import { raceWithSignal } from "../../application/shared-inflight.mjs";
+import { SharedInflight } from "../../application/shared-inflight.mjs";
 import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
@@ -25,6 +25,8 @@ const BASH_OUTPUT_LIMIT = 4 * 1024 * 1024;
 const AUDIT_COMMAND_LIMIT = 200;
 const PING_INTERVAL_MS = 10000;
 const PONG_TIMEOUT_MS = 10000;
+const RECONNECT_BASE_DELAY_MS = 1000;
+const MAX_AUTO_RECONNECT_ATTEMPTS = 3;
 const SUSPENDED_BACKOFF_MS = 60000;
 export function newInstallId() {
   return `inst_${randomUUID().replaceAll("-", "")}`;
@@ -903,7 +905,7 @@ export class HeadlessDevice {
   ws = null;
   ready = false;
   closed = false;
-  connectPromise = null;
+  connectInflight = new SharedInflight();
   readyResolve = null;
   readyReject = null;
   streams = new Map;
@@ -911,8 +913,12 @@ export class HeadlessDevice {
   pingTimer = null;
   pongTimer = null;
   connectTimer = null;
+  reconnectTimer = null;
+  reconnectAttempts = 0;
   pingIntervalMs;
   pongTimeoutMs;
+  autoReconnect;
+  reconnectBaseDelayMs;
   constructor(options) {
     this.credential = options.credential;
     this.versionProbe = options.versionProbe;
@@ -935,6 +941,8 @@ export class HeadlessDevice {
     this.toolBridge = options.toolBridge;
     this.pingIntervalMs = Math.max(10, Number(options.pingIntervalMs) || PING_INTERVAL_MS);
     this.pongTimeoutMs = Math.max(10, Number(options.pongTimeoutMs) || PONG_TIMEOUT_MS);
+    this.autoReconnect = options.autoReconnect !== false;
+    this.reconnectBaseDelayMs = Math.max(50, Number(options.reconnectBaseDelayMs) || RECONNECT_BASE_DELAY_MS);
   }
   get info() {
     return {
@@ -948,19 +956,43 @@ export class HeadlessDevice {
       return;
     this.roots.set(jamId, path.resolve(root));
   }
+  clearReconnect() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+  scheduleReconnect() {
+    if (!this.autoReconnect || this.closed || this.ready || this.reconnectTimer)
+      return;
+    if (this.reconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS)
+      return;
+    const attempt = this.reconnectAttempts;
+    this.reconnectAttempts += 1;
+    const delay = this.reconnectBaseDelayMs * (1 << attempt);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed || this.ready)
+        return;
+      void this.ensure(READY_TIMEOUT_MS).catch((error) => {
+        if (!this.closed && !tokenRejected(error))
+          this.scheduleReconnect();
+      });
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
   async ensure(timeoutMs = READY_TIMEOUT_MS, signal) {
     if (signal?.aborted)
       throw abortError();
     if (this.ready && this.ws?.readyState === 1)
       return;
-    if (this.connectPromise)
-      return await raceWithSignal(this.connectPromise, signal);
-    this.connectPromise = this.connect(timeoutMs, signal);
-    this.connectPromise.catch(() => {});
+    this.clearReconnect();
     try {
-      await this.connectPromise;
-    } finally {
-      this.connectPromise = null;
+      await this.connectInflight.run("connect", (sharedSignal) => this.connect(timeoutMs, sharedSignal), signal);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError")
+        throw abortError();
+      throw error;
     }
   }
   clearStreams() {
@@ -977,6 +1009,7 @@ export class HeadlessDevice {
     }
   }
   handleDeadSocket(reason) {
+    const wasReady = this.ready;
     this.ready = false;
     this.clearPing();
     this.clearStreams();
@@ -985,12 +1018,16 @@ export class HeadlessDevice {
     try {
       ws?.close(4000, reason);
     } catch {}
+    if (wasReady && !this.closed)
+      this.scheduleReconnect();
   }
   close() {
     this.closed = true;
     this.ready = false;
+    this.clearReconnect();
     this.clearPing();
     this.clearStreams();
+    this.connectInflight.clear();
     if (this.connectTimer) {
       clearTimeout(this.connectTimer);
       this.connectTimer = null;
@@ -1111,15 +1148,19 @@ export class HeadlessDevice {
     ws.addEventListener("close", (event) => {
       if (this.ws !== ws)
         return;
+      const wasReady = this.ready;
       this.ready = false;
       this.ws = null;
       this.clearPing();
       this.clearStreams();
       clearTimeout(timer);
-      if (!this.readyResolve)
-        return;
       const reason = String(event.reason || "");
       const rejected = [4001, 4003, 4401, 4403].includes(Number(event.code)) || /auth|token|unauthor|forbidden/iu.test(reason);
+      if (!this.readyResolve) {
+        if (wasReady && !this.closed && !rejected)
+          this.scheduleReconnect();
+        return;
+      }
       const failure = new CapyError("upstream_unavailable", `Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
       failure.code = rejected ? "device_token_rejected" : "device_connect_failed";
       this.readyReject?.(failure);
@@ -1145,6 +1186,7 @@ export class HeadlessDevice {
       this.readyReject = null;
     }
     this.ready = true;
+    this.reconnectAttempts = 0;
   }
   send(frame) {
     if (!this.ws || this.ws.readyState !== 1)

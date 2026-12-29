@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.25 — 2026-12-29
+
+**抗中途断链加固：修复长流 JWT 续期命中缓存、工具等待触发 90s 空闲断链、单次心跳抖动熔断与设备隧道断线不重连**
+
+- 修复实时流运行约 1 分钟后 JWT 续期可能断链的 Bug：`ChatUseCase.sessionJwt` 支持 `forceRefresh`，`realtime` 与 `ToolBridge` 的 `refreshToken` 绕过 50 秒缓存强制换新；`RealtimeClient.scheduleAuth` 临近过期时缩短重试间隔。
+- 避免慢工具调用被实时流 90 秒空闲超时误杀：`ToolBridgeHub` 挂起等待客户端执行工具期间暂停 `RealtimeClient` 空闲超时计时，结算后自动恢复；支持通过 `MAGPIE_CAPY_REALTIME_IDLE_MS` 调整空闲超时，并将 `nativeToolSettleMs` 兜底窗口由 30 秒放宽至 90 秒。
+- 增强实时流心跳抗抖动：`RealtimeClient` 收到任意入站帧即清零心跳超时，单次 `pong` 超时后自动补发一次重试心跳（连续 2 次无响应才判定断链熔断），避免偶发代理抖动触发 60 秒全账号熔断。
+- 无头设备隧道抗断连与并发隔离：`HeadlessDevice.ensure` 接入 `SharedInflight` 隔离各调用方 `AbortSignal`（单请求取消不再连带关掉共享连接）；已就绪隧道遭遇非鉴权意外断链时按 1s/2s/4s 指数退避自动重连。
+- 新增 `tests/capy-anti-interruption.test.mjs`（4 条）并同步更新 `docs/internals.md`。
+
 ## 0.3.24 — 2026-12-29
 
 **全面优化模型展示、额度卡片、登录引导、错误提示与首轮/取消响应体验**

@@ -701,7 +701,7 @@ export class ChatUseCase {
       toolBridgeSession = toolBridgeHub.sessionFor(thread.id, {
         realtime,
         token: jwt,
-        refreshToken: () => this.sessionJwt(session, run.signal),
+        refreshToken: () => this.sessionJwt(session, run.signal, { forceRefresh: true }),
         accountKey: account,
       });
       if (continuation) {
@@ -725,7 +725,7 @@ export class ChatUseCase {
     } else if (realtime) {
       realtimeIterator = realtime.stream({
         token: jwt,
-        refreshToken: () => this.sessionJwt(session, run.signal),
+        refreshToken: () => this.sessionJwt(session, run.signal, { forceRefresh: true }),
         jamId: thread.id,
         accountKey: account,
         signal: run.signal
@@ -1199,16 +1199,20 @@ export class ChatUseCase {
       await this.options.app.interruptJam(jwt, session.orgId, jamId, undefined, session.clientId);
     } catch {}
   }
-  async sessionJwt(session, signal) {
+  async sessionJwt(session, signal, options = {}) {
     const key = `${accountKey(session)}:${session.clerk.sessionId}`;
-    const hit = this.jwtCache.get(key);
-    const now = this.options.clock.now();
-    if (hit) {
-      if (hit.expiresAt > now)
-        return hit.jwt;
-      this.jwtCache.delete(key);
+    const forceRefresh = options?.forceRefresh === true;
+    if (!forceRefresh) {
+      const hit = this.jwtCache.get(key);
+      const now = this.options.clock.now();
+      if (hit) {
+        if (hit.expiresAt > now)
+          return hit.jwt;
+        this.jwtCache.delete(key);
+      }
     }
-    return await this.jwtInflight.run(key, async (sharedSignal) => {
+    const flightKey = forceRefresh ? `${key}:force` : key;
+    return await this.jwtInflight.run(flightKey, async (sharedSignal) => {
       const jwt = await this.options.app.sessionJwt(session.clerk, sharedSignal);
       while (this.jwtCache.size >= MAX_JWT_ENTRIES) {
         const oldest = this.jwtCache.keys().next().value;
