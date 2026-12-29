@@ -128,7 +128,9 @@ npm pack --dry-run
 | `MAGPIE_CAPY_STATE_DIR` | 设备状态目录 |
 | `MAGPIE_CAPY_DEVICE_NAME` | 设备显示名 |
 | `MAGPIE_CAPY_WORKTREE_BASE` | 无头设备 worktree 根目录 |
-| `MAGPIE_CAPY_BROWSER` | 浏览器登录使用的浏览器可执行文件 |
+| `MAGPIE_CAPY_BROWSER` | 手动登录和后台加载线程页使用的 Chromium 可执行文件路径 |
+| `MAGPIE_CAPY_OPEN_ON_ADS` | 设为 `1` 后，广告校验触发时用静音无头浏览器加载线程页，加载后手动重试 |
+| `MAGPIE_CAPY_WAIT_ON_ADS` | 设为 `1` 后，自动在后台加载线程页并等待续跑，默认最多等 90 秒。两个开关均默认关闭，自动续跑只需开启这一项 |
 | `MAGPIE_CAPY_BASH` | `bash` 机器工具使用的 shell |
 
 ---

@@ -70,7 +70,7 @@ test("_internal 是对象，helper 不暴露成顶层函数导出", () => {
   assert.equal(_internal.PROVIDER, "capy")
   assert.equal(typeof _internal.staticModels, "function")
   assert.ok(Array.isArray(_internal.MODELS))
-  assert.equal(_internal.MODELS.filter(model => model.context > 0).length, 77)
+  assert.equal(_internal.MODELS.filter(model => model.context > 0).length, 78)
 })
 
 test("九项钩子齐全", async () => {

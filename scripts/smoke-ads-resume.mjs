@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// scripts/smoke-ads-resume.mjs —— 长程任务遇到 ads_required：真实弹窗 + 网页端播放广告 + 保活续跑 端到端实测脚本
+// scripts/smoke-ads-resume.mjs —— 验证后台浏览器跨线程复用、保活和自动续跑
 //
 // 两种模式：
 //   1. 默认（--real-browser）：启动本地真实 HTTP 广告页，加载真实 CapyAuthPlugin（waitOnAds: true），
-//      执行 3 轮长程任务（含工具调用），第 2 轮触发 ads_required → 用系统默认浏览器真实弹出线程页
-//      并播放广告倒计时 → 播放完成后自动通知服务端放行 → 插件 SSE : keepalive 保活并自动续跑完整个长程任务！
+//      第 2、3 轮分别触发 ads_required，用同一无头浏览器加载两个本地页面，收到回执后续跑。
+//      加 --no-browser 时模拟 Chromium 子进程。
 //   2. --live-gateway：直连本机运行中的 Magpie 网关（http://127.0.0.1:3425），用真实 capy DeepSeek -ads
 //      模型跑多轮长程任务，统计保活帧、延迟与续跑表现。
 //
@@ -14,8 +14,10 @@
 //   node scripts/smoke-ads-resume.mjs --ad-ms=3000
 
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
 import http from "node:http"
 import { CapyAuthPlugin } from "../index.mjs"
+import { fakeChromium } from "../tests/fake-chromium.mjs"
 
 const args = process.argv.slice(2)
 const LIVE_GATEWAY = args.includes("--live-gateway")
@@ -91,7 +93,7 @@ async function runRealBrowserE2E() {
     if (req.method === "GET" && threadMatch) {
       const jamId = threadMatch[1]
       pageOpened.add(jamId)
-      console.log(`[${ts()}] 🌐 真实浏览器已打开线程广告页: ${jamId}`)
+      console.log(`[${ts()}] 🌐 收到线程页请求: ${jamId}`)
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
       res.end(adPageHtml(jamId, AD_PLAY_MS))
       return
@@ -112,7 +114,7 @@ async function runRealBrowserE2E() {
   const port = server.address().port
   console.log(`[${ts()}] 本地真实广告测试页已启动: http://127.0.0.1:${port}`)
 
-  // 2. 用真实 CapyAuthPlugin 跑 3 轮长程任务，第 2 轮触发 ads_required
+  // 2. 两个独立线程先后触发 ads_required。
   const originalFetch = globalThis.fetch
   const jwt = makeFakeJwt()
   let round = 0
@@ -152,13 +154,13 @@ async function runRealBrowserE2E() {
           { status: 200, headers: { "content-type": "text/event-stream" } },
         )
       }
+      if (!adCompleted.has(currentJamId)) {
+        return new Response(
+          `event: error\ndata: ${JSON.stringify({ code: "ads_required", message: "Ads pay for this free model. Your client has not loaded them for your recent messages." })}\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        )
+      }
       if (round === 2) {
-        if (!adCompleted.has(currentJamId)) {
-          return new Response(
-            `event: error\ndata: ${JSON.stringify({ code: "ads_required", message: "Ads pay for this free model. Your client has not loaded them for your recent messages." })}\n\n`,
-            { status: 200, headers: { "content-type": "text/event-stream" } },
-          )
-        }
         return new Response(
           `event: assistant\ndata: ${JSON.stringify({ callId: "c2", text: "阶段 2 续跑成功：广告加载后继续完成全部代码分析与修复！" })}\n\nevent: done\ndata: {}\n\n`,
           { status: 200, headers: { "content-type": "text/event-stream" } },
@@ -172,8 +174,16 @@ async function runRealBrowserE2E() {
     return new Response("{}", { status: 404, headers: { "content-type": "application/json" } })
   }
 
+  const launch = NO_BROWSER ? fakeChromium(null, (target) => {
+    void originalFetch(target).then(() => {
+      const jamId = target.split("/").pop()
+      setTimeout(() => void originalFetch(`http://127.0.0.1:${port}/ad-complete/${jamId}`, { method: "POST" }), AD_PLAY_MS)
+    })
+  }).spawnImpl : spawn
+  let starts = 0
+  let plugin
   try {
-    const plugin = await CapyAuthPlugin({ client: {} }, {
+    plugin = await CapyAuthPlugin({ client: {} }, {
       prewarmDevice: false,
       proxy: false,
       realtime: false,
@@ -183,20 +193,13 @@ async function runRealBrowserE2E() {
       adsRetryIntervalMs: 1000,
       adsKeepaliveMs: 1000,
       threadUrl: (jamId) => `http://127.0.0.1:${port}/thread/${encodeURIComponent(jamId)}`,
-      ...NO_BROWSER ? {
-        spawnImpl: (_cmd, cmdArgs) => {
-          const target = cmdArgs.find((a) => String(a).startsWith("http://127.0.0.1"))
-          if (target) {
-            void originalFetch(target).then(() => {
-              setTimeout(() => {
-                const jamId = target.split("/").pop()
-                void originalFetch(`http://127.0.0.1:${port}/ad-complete/${jamId}`, { method: "POST" })
-              }, AD_PLAY_MS)
-            })
-          }
-          return { on() {}, unref() {} }
-        },
-      } : {},
+      spawnImpl(exe, args, options) {
+        assert.ok(args.includes("--headless=new") && args.includes("--mute-audio") && options.windowsHide)
+        starts += 1
+        const child = launch(exe, args, options)
+        console.log(`[${ts()}] 后台浏览器启动，PID ${child.pid ?? "模拟"}`)
+        return child
+      },
     })
 
     const auth = {
@@ -232,9 +235,9 @@ async function runRealBrowserE2E() {
     assert.match(body1, /阶段 1 完成/)
     console.log(`[${ts()}] ✅ 阶段 1 完成`)
 
-    // 阶段 2（触发 ads_required -> 真实浏览器弹出广告页 -> SSE 保活 -> 自动续跑）
+    // 阶段 2（后台加载线程页 -> SSE 保活 -> 自动续跑）
     round = 2
-    console.log(`[${ts()}] ▶ 长程任务 阶段 2 启动（将命中 ads_required 并自动拉起真实浏览器播放广告）...`)
+    console.log(`[${ts()}] ▶ 长程任务 阶段 2 启动（后台加载线程页）...`)
     const r2 = await loader.fetch("https://api.capy.ai/api/v1/chat/completions", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -264,8 +267,8 @@ async function runRealBrowserE2E() {
         console.log(`[${ts()}] 💓 收到 SSE 保活帧 #${keepaliveCount}（保持长连接不断开）`)
       }
     }
-    assert.ok(pageOpened.has(currentJamId), "浏览器必须真实访问了线程广告页")
-    assert.ok(adCompleted.has(currentJamId), "网页端必须真实完成了广告播放")
+    assert.ok(pageOpened.has(currentJamId), "本地服务必须收到线程页请求")
+    assert.ok(adCompleted.has(currentJamId), "本地服务必须收到页面回执")
     assert.ok(keepaliveCount >= 1, "等待期间必须发出 SSE keepalive")
     assert.match(body2, /阶段 2 续跑成功/)
     console.log(`[${ts()}] ✅ 阶段 2 自动续跑成功（共收 ${keepaliveCount} 次 keepalive，同线程 ${currentJamId} 未中断）`)
@@ -283,9 +286,12 @@ async function runRealBrowserE2E() {
     })
     const body3 = await r3.text()
     assert.match(body3, /阶段 3 总结完成/)
-    console.log(`[${ts()}] ✅ 阶段 3 总结完成！总耗时 ${ts()}`)
-    plugin.dispose()
+    assert.equal(pageOpened.size, 2)
+    assert.equal(adCompleted.size, 2)
+    assert.equal(starts, 1)
+    console.log(`[${ts()}] ✅ 两个线程复用一次浏览器启动，均已续跑`)
   } finally {
+    plugin?.dispose()
     globalThis.fetch = originalFetch
     server.close()
     server.closeAllConnections?.()

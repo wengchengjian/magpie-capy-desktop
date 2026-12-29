@@ -263,6 +263,18 @@ test("Capy 目录：正确识别 deepseek-v4.1-flash-ads 与 deepseek-v4.1-flash
   })
 })
 
+test("DeepSeek ADS：静态目录和缺少窗口的同名条目使用实测值，显式窗口优先", async () => {
+  for (const context of [undefined, 524288]) {
+    const { fetchImpl } = makeMockFetch({ models: [{ id: DEEPSEEK_ADS, ads: true, limits: { context } }] })
+    await withMockPlugin({ fetchImpl, realtime: false }, async (_loader, plugin) => {
+      const initial = await plugin.provider.models({})
+      assert.equal(initial[DEEPSEEK_ADS].limit.context, 1048576)
+      const live = await plugin.provider.models({}, { auth: authRecord() })
+      assert.equal(live[DEEPSEEK_ADS].limit.context, context ?? 1048576)
+    })
+  }
+})
+
 test("Codex + deepseek-v4.1-flash-ads：/responses 流式工具调用（exec_command）→ 回传 function_call_output 复用同一 jam 并清洗思考信封", async () => {
   const createdJams = []
   const sentMessages = []
@@ -368,6 +380,41 @@ test("Codex + deepseek-v4.1-flash-ads：/responses 流式工具调用（exec_com
   assert.equal(sentMessages.length, 1)
   assert.equal(sentMessages[0].id, createdJams[0].id)
   assert.match(sentMessages[0].payload.text, /0\.3\.22/u)
+})
+
+test("Codex Responses：shell 信封转换遵守客户端 schema 和 tool_choice 限制", async () => {
+  const FakeWS = createFakeRealtimeWebSocket(({ pushDelta }) => {
+    const text = JSON.stringify({ tool_calls: [{ name: "shell", arguments: { command: "Get-ChildItem", cwd: "repo" } }] })
+    pushDelta({ type: "llm-event", event: { type: "text-delta", text } })
+    pushDelta({ type: "run-end", status: "done" })
+  })
+  const { fetchImpl } = makeMockFetch()
+  await withMockPlugin({ fetchImpl, WebSocketImpl: FakeWS }, async (loader) => {
+    const tools = [
+      { type: "function", name: "view_image", parameters: { properties: { path: {} } } },
+      { type: "function", name: "exec_command", parameters: { properties: { cmd: {}, workdir: {} }, required: ["cmd"] } },
+    ]
+    for (const stream of [true, false]) {
+      const onlyImage = { type: "allowed_tools", mode: "auto", tools: [{ type: "function", name: "view_image" }] }
+      for (const choice of ["auto", "none", { type: "function", name: "view_image" }, onlyImage]) {
+        const res = await loader.fetch("https://api.capy.ai/api/v1/responses", {
+          method: "POST",
+          body: JSON.stringify({ model: DEEPSEEK_ADS, input: "List files", tools, tool_choice: choice, stream }),
+        })
+        const raw = await res.text()
+        assert.doesNotMatch(raw, /tool_calls/u)
+        const response = stream ? parseResponsesSse(raw).at(-1).data.response : JSON.parse(raw)
+        if (choice === "auto") {
+          const call = response.output.find((item) => item.type === "function_call")
+          assert.equal(call?.name, "exec_command")
+          assert.deepEqual(JSON.parse(call.arguments), { cmd: "Get-ChildItem", workdir: "repo" })
+        } else {
+          assert.equal(response.error?.code, "upstream_error")
+          assert.doesNotMatch(raw, /Get-ChildItem/u)
+        }
+      }
+    }
+  })
 })
 
 test("Codex + deepseek-v4.1-flash-1214-ads：超过 2MB 的长会话请求体不再报 413，且识别广告校验 403 并附带线程链接", async () => {

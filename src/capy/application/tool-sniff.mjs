@@ -1,4 +1,5 @@
 import { parseToolCalls } from "./tools.mjs";
+import { CapyError } from "../domain/errors.mjs";
 export const SNIFF_LIMIT_BYTES = 64 * 1024;
 function byteLength(text) {
   return Buffer.byteLength(text, "utf8");
@@ -65,6 +66,10 @@ function couldBeToolEnvelope(text) {
   return true;
 }
 
+function invalidToolEvent() {
+  return { type: "error", error: new CapyError("upstream_error", "Capy 返回了本轮未允许的工具或无效参数，请重试。") };
+}
+
 export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_LIMIT_BYTES, onTool) {
   const iterator = events[Symbol.asyncIterator]();
   const buffered = [];
@@ -101,6 +106,10 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
       if (scanner.isClosed) {
         const candidate = buffer.trim();
         const parsed = parseToolCalls(candidate, allowedNames);
+        if (!parsed && isToolCallsEnvelope(tryJson(candidate))) {
+          await closeQuietly(iterator);
+          return { kind: "text", events: replay([invalidToolEvent()], null) };
+        }
         if (!parsed)
           return asText();
         try {
@@ -186,6 +195,10 @@ export async function* sniffToolStream(events, allowedNames, limitBytes = SNIFF_
         if (scanner.isClosed) {
           const candidate = buffer.trim();
           const parsed = parseToolCalls(candidate, allowedNames);
+          if (!parsed && isToolCallsEnvelope(tryJson(candidate))) {
+            yield invalidToolEvent();
+            return;
+          }
           if (parsed) {
             try {
               onTool?.({ text: candidate, calls: parsed.calls });
@@ -468,7 +481,8 @@ export async function* sanitizeMessageUserStream(events, options = {}) {
       yield { type: "delta", text };
     },
     *onEnvelope(objectText) {
-      const extracted = messageUserText(tryJson(objectText));
+      const value = tryJson(objectText);
+      const extracted = messageUserText(value);
       if (extracted !== null) {
         if (!messageUserSeen && extracted) {
           messageUserSeen = true;
@@ -478,6 +492,9 @@ export async function* sanitizeMessageUserStream(events, options = {}) {
             yield { type: "delta", text: suffix };
           }
         }
+      } else if (options.clientTools && emittedText.trim() && isToolCallsEnvelope(value)) {
+        // 已输出正文时，后续信封可能是示例，不能当作独立工具请求执行。
+        yield invalidToolEvent();
       } else {
         emittedText += objectText;
         yield { type: "delta", text: objectText };

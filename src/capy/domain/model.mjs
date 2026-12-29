@@ -9,6 +9,8 @@ export const EXTRA_FREE_MODELS = [
   {
     id: "deepseek/deepseek-v4.1-flash-ads",
     name: "DeepSeek V4.1 Flash (Free with ads)",
+    // Capy /app/models 的 limits.context，网关 /v1/models 用 context_window 核对。
+    context: 1_048_576,
     reasoningModes: ["none", "low", "high", "max"]
   }
 ];
@@ -55,7 +57,7 @@ export function describeModel(raw, options) {
     name,
     vendor: vendorOf(id),
     free: raw.free === true || raw.ads === true || isFreeModel(id),
-    context: raw.context,
+    context: raw.context ?? EXTRA_FREE_BY_ID.get(id)?.context,
     reasoningModes,
     capabilities: {
       text: true,

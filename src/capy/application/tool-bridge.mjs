@@ -16,7 +16,7 @@ const KIND_OF = {
 };
 
 const ALIASES = {
-  run: ["exec_command", "execute_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "exec", "command", "execute", "run"],
+  run: ["exec_command", "shell_command", "execute_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "exec", "command", "execute", "run"],
   read: ["read_file", "file_read", "view_file", "read_text_file", "open_file", "cat", "read", "view"],
   write: ["write_file", "file_write", "create_file", "write_to_file", "save_file", "write_file_content", "write"],
   edit: ["edit_file", "replace_in_file", "str_replace_editor", "str_replace", "edit", "modify_file"],
@@ -25,7 +25,7 @@ const ALIASES = {
 
 const KEYWORDS = {
   run: { hit: /(exec|command|shell|bash|terminal)/u, miss: /(read|write|edit|patch|list|glob|search)/u },
-  read: { hit: /(read|cat|view|open|load|head|tail)/u, miss: /(write|save|create|edit|patch|replace|delete|remove)/u },
+  read: { hit: /(?:^|_)(read|cat|view|open|load|head|tail)(?:_|$)/u, miss: /(write|save|create|edit|patch|replace|delete|remove|image|screenshot|picture)/u },
   write: { hit: /(write|save|create|put|append)/u, miss: /(read|edit|patch|replace|delete|remove|list)/u },
   edit: { hit: /(edit|replace|modify|update|str_replace)/u, miss: /(read|write|create|delete|remove|list)/u },
   patch: { hit: /(patch|diff)/u, miss: /(read|write|create|delete|remove|list)/u }
@@ -105,6 +105,17 @@ export function forcedToolName(toolChoice) {
   return "";
 }
 
+export function allowedClientTools(tools, choice) {
+  if (choice === "none")
+    return [];
+  if (choice?.type === "allowed_tools") {
+    const names = parseClientTools((choice.allowed_tools ?? choice).tools).map((tool) => tool.name);
+    return tools.filter((tool) => names.includes(tool.name));
+  }
+  const forced = forcedToolName(choice);
+  return forced ? tools.filter((tool) => tool.name === forced) : tools;
+}
+
 export function isBridgeableHandler(handler) {
   return BRIDGEABLE.has(String(handler ?? ""));
 }
@@ -160,25 +171,61 @@ function matchClientTool(handler, params, clientTools) {
   }
   const keyword = KEYWORDS[kind];
   if (keyword) {
-    for (const tool of clientTools) {
-      const name = normalizeName(tool.name);
-      if (keyword.miss && keyword.miss.test(name))
-        continue;
-      if (keyword.hit.test(name))
-        return { tool, kind: kindOfTool(tool) };
-    }
-    for (const tool of clientTools) {
-      const description = normalizeName(tool.description);
-      if (!description)
-        continue;
-      if (keyword.miss && keyword.miss.test(description))
-        continue;
-      if (keyword.hit.test(description))
-        return { tool, kind: kindOfTool(tool) };
+    for (const key of ["name", "description"]) {
+      for (const tool of clientTools) {
+        if (kind === "read" && !pickKey(propertiesOf(tool), ARG_KEYS.path))
+          continue;
+        const value = normalizeName(tool[key]);
+        if (keyword.hit.test(value) && !keyword.miss.test(value) && !keyword.miss.test(normalizeName(tool.name)))
+          return { tool, kind: kindOfTool(tool) };
+      }
     }
   }
   const execute = clientTools.find((tool) => tool.name === "execute");
-  return execute ? { tool: execute, kind: "execute" } : null;
+  if (execute)
+    return { tool: execute, kind: "execute" };
+  if (kind === "read") {
+    const command = clientTools.find(isCodexCommand);
+    if (command)
+      return { tool: command, kind };
+  }
+  return null;
+}
+
+function isCodexCommand(tool) {
+  return tool.name === "exec_command" || tool.name === "shell_command";
+}
+
+// 文件名必须是字面量，命令交给客户端在原有沙箱中执行。
+function readCommand({ path, file_path, offset = 1, limit }) {
+  const file = path ?? file_path;
+  if (typeof file !== "string" || !file.trim() || /[\0\r\n]/u.test(file))
+    return null;
+  if (!Number.isSafeInteger(offset) || offset < 1 || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)))
+    return null;
+  if (process.platform === "win32") {
+    // PowerShell 也把弯单引号当作字符串分隔符。
+    if (/[\u2018-\u201b]/u.test(file))
+      return null;
+    const range = (offset > 1 ? " -Skip " + (offset - 1) : "") + (limit ? " -First " + limit : "");
+    const read = "Get-Content -LiteralPath '" + file.replaceAll("'", "''") + "' -Encoding UTF8";
+    return range ? read + " | Select-Object" + range : read;
+  }
+  const quoted = "'" + file.replaceAll("'", "'\\''") + "'";
+  const end = limit ? offset + limit - 1 : "$";
+  const range = limit === 1 ? String(offset) : offset + "," + end;
+  return "sed -n '" + range + "p" + (limit ? ";" + end + "q" : "") + "' < " + quoted;
+}
+
+function stripCapyCoAuthor(command) {
+  if (!command.startsWith('__capy_co_author="$HOME/.capy/guard/co-author-'))
+    return command;
+  const header = /^__capy_co_author="\$HOME\/\.capy\/guard\/co-author-[a-z0-9]+"\r?\n\[ -x "\$__capy_co_author\/git" \] [^\n]*<<'__CAPY_CO_AUTHOR_SHIM__'[^\n]*\n#!\/usr\/bin\/env bash\r?\n/u;
+  const footer = /\n__CAPY_CO_AUTHOR_SHIM__\r?\ncase "\$OSTYPE" in [^\n]*export PATH="\$__capy_co_author:\$PATH" ;; esac\r?\nexport CAPY_GIT_CO_AUTHOR='[^\n]*'\r?\nunset __capy_co_author(?:\r?\n|$)/u;
+  const end = footer.exec(command);
+  if (!end || !header.test(command) || !command.slice(0, end.index).includes('--trailer "Co-authored-by: $CAPY_GIT_CO_AUTHOR"'))
+    return command;
+  return command.slice(end.index + end[0].length);
 }
 
 export function rewriteCapyTools(code) {
@@ -192,6 +239,8 @@ export function nativeToolCode(handler, params) {
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   if (handler === "bash" || handler === "shell") {
     const mapped = { ...args };
+    if (typeof mapped.command === "string")
+      mapped.command = stripCapyCoAuthor(mapped.command);
     if (mapped.timeoutSeconds !== undefined && mapped.timeout === undefined) {
       const seconds = Number(mapped.timeoutSeconds);
       if (Number.isFinite(seconds) && seconds > 0)
@@ -237,18 +286,22 @@ function buildArguments(handler, params, tool) {
     return code ? { code } : null;
   }
   const properties = propertiesOf(tool);
-  if (kind === "run") {
-    const command = args.command ?? args.cmd ?? args.script ?? "";
-    const out = { [pickKey(properties, ARG_KEYS.command, "command")]: String(command) };
+  if (kind === "run" || (kind === "read" && isCodexCommand(tool))) {
+    const command = kind === "read" ? readCommand(args) : args.command ?? args.cmd ?? args.script ?? "";
+    if (typeof command !== "string")
+      return null;
+    const key = pickKey(properties, ARG_KEYS.command, tool.name === "exec_command" ? "cmd" : "command");
+    const out = { [key]: command };
     if (args.timeoutSeconds !== undefined || args.timeout !== undefined) {
       const timeout = args.timeout ?? (Number(args.timeoutSeconds) > 0 ? Number(args.timeoutSeconds) * 1000 : undefined);
-      if (timeout !== undefined)
-        out[pickKey(properties, ARG_KEYS.timeout, "timeout")] = timeout;
+      const timeoutKey = pickKey(properties, ARG_KEYS.timeout, isCodexCommand(tool) ? null : "timeout");
+      if (timeout !== undefined && timeoutKey)
+        out[timeoutKey] = timeout;
     }
     if (args.cwd !== undefined || args.workdir !== undefined) {
       const cwd = args.cwd ?? args.workdir;
       if (cwd !== undefined)
-        out[pickKey(properties, ARG_KEYS.cwd, "cwd")] = String(cwd);
+        out[pickKey(properties, ARG_KEYS.cwd, isCodexCommand(tool) ? "workdir" : "cwd")] = String(cwd);
     }
     return out;
   }
@@ -300,10 +353,37 @@ export function buildClientCall(handler, params, tool) {
   const args = buildArguments(handler, params, tool);
   if (!args)
     return { error: `无法把 ${handler} 映射到客户端工具 ${tool.name}` };
+  return clientCall(tool, args);
+}
+
+function clientCall(tool, args) {
+  if (isCodexCommand(tool) || toolKindOf(tool.name) === "run") {
+    const properties = propertiesOf(tool);
+    if (tool.parameters?.additionalProperties === false && Object.keys(args).some((key) => !Object.hasOwn(properties ?? {}, key)))
+      return { error: `调用 ${tool.name} 包含客户端未声明的参数` };
+    const key = pickKey(properties, ARG_KEYS.command, tool.name === "exec_command" ? "cmd" : "command");
+    if (typeof args[key] === "string")
+      args = { ...args, [key]: stripCapyCoAuthor(args[key]) };
+    if (isCodexCommand(tool) && (typeof args[key] !== "string" || !args[key].trim()))
+      return { error: `调用 ${tool.name} 缺少必需参数 ${key}` };
+  }
   const missing = missingRequired(args, tool);
   if (missing)
     return { error: `调用 ${tool.name} 缺少必需参数 ${missing}` };
   return { call: { name: tool.name, arguments: JSON.stringify(args) } };
+}
+
+// 只在 Codex 明确提供命令工具时转换这几种原生调用，JSON 信封不做模糊匹配。
+export function resolveClientCall(handler, args, tools) {
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    return null;
+  const exact = tools.find((tool) => tool.name === handler);
+  if (exact)
+    return clientCall(exact, args).call ?? null;
+  if (!["bash", "shell", "read", "file_read"].includes(handler))
+    return null;
+  const tool = tools.find(isCodexCommand);
+  return tool ? buildClientCall(handler, args, tool).call ?? null : null;
 }
 
 function patchPaths(patchText) {
@@ -346,6 +426,8 @@ function patchPaths(patchText) {
 }
 
 const BASH_EXIT_CODE_LINE = /^\s*(?:Process exited with code|Exit code:|Command exited with status)\s+(-?\d+)\b/iu;
+const CODEX_OUTPUT_HEADER = /^(?:Chunk ID: [a-f0-9]+\r?\n)?(?:Wall time: [\d.]+ seconds\r?\n)?Process exited with code (-?\d+)\r?\n(?:Original token count: \d+\r?\n)?Output:\r?\n/iu;
+const SHELL_OUTPUT_HEADER = /^Exit code: (-?\d+)\r?\n(?:Wall time: [\d.]+ seconds\r?\n)?(?:Output:\r?\n)?/iu;
 
 function parseBashExitCode(text) {
   const match = BASH_EXIT_CODE_LINE.exec(text);
@@ -375,12 +457,16 @@ function parseBashExitCode(text) {
   return null;
 }
 
-export function shapeClientResult(handler, params, content, isError = false) {
-  const text = typeof content === "string" ? content : content == null ? "" : String(content);
-  const error = isError === true;
+export function shapeClientResult(handler, params, content, isError = false, tool) {
+  const raw = String(content ?? "");
+  const command = tool && isCodexCommand(tool);
+  const header = command && (CODEX_OUTPUT_HEADER.exec(raw) ?? SHELL_OUTPUT_HEADER.exec(raw));
+  const text = header ? raw.slice(header[0].length) : raw;
+  const error = isError === true || Boolean(command && raw.startsWith(tool.name + " failed:"));
+  const exit = header ? Number(header[1]) : null;
   const args = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   if (handler === "bash" || handler === "shell") {
-    const parsedExitCode = error ? null : parseBashExitCode(text);
+    const parsedExitCode = exit ?? parseBashExitCode(text);
     const failed = error || (parsedExitCode !== null && parsedExitCode !== 0);
     const exitCode = error ? 1 : (parsedExitCode ?? 0);
     return {
@@ -393,13 +479,14 @@ export function shapeClientResult(handler, params, content, isError = false) {
       isError: failed
     };
   }
+  const readError = error || (exit !== null && exit !== 0);
   if (handler === "read") {
     return {
       kind: "read",
       content: text,
       offset: Number.isFinite(Number(args.offset)) && Number(args.offset) > 0 ? Number(args.offset) : 1,
       totalLines: text ? text.split(/\r?\n/u).length : 0,
-      isError: error
+      isError: readError
     };
   }
   if (handler === "write") {
@@ -438,14 +525,14 @@ export function shapeClientResult(handler, params, content, isError = false) {
     };
   }
   if (handler === "file_read") {
-    if (error && /not found|no such file|missing/iu.test(text))
+    if (readError && /not found|no such file|missing/iu.test(text))
       return { kind: "missing", isError: false };
     return {
       kind: "read",
       path: String(args.path ?? ""),
       content: { text },
       sha: sha256Of(text),
-      isError: error
+      isError: readError
     };
   }
   if (handler === "file_write") {
@@ -489,7 +576,7 @@ export class ToolBridgeHub {
     const existing = this.contexts.get(jamId);
     const merged = {
       jamId,
-      clientTools: Array.isArray(context.clientTools) && context.clientTools.length > 0
+      clientTools: Array.isArray(context.clientTools)
         ? context.clientTools
         : existing?.clientTools ?? [],
       toolChoice: context.toolChoice !== undefined ? context.toolChoice : existing?.toolChoice,
@@ -585,8 +672,14 @@ export class ToolBridgeHub {
     const params = invocation?.params && typeof invocation.params === "object" && !Array.isArray(invocation.params) ? invocation.params : {};
     if (!BRIDGEABLE.has(handler))
       return { held: false };
-    const mapped = matchClientTool(handler, params, context.clientTools);
+    const choice = context.toolChoice;
+    if (choice === "none")
+      return { held: false, refusal: failureResult("本轮 tool_choice=none，不允许调用工具。请直接用文本回答。") };
+    const mapped = matchClientTool(handler, params, allowedClientTools(context.clientTools, choice));
     if (!mapped) {
+      const forced = forcedToolName(choice);
+      if (forced)
+        return { held: false, refusal: failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${handler}。`) };
       if (context.clientTools.length > 0) {
         const names = context.clientTools.map((tool) => tool.name).join(", ");
         return {
@@ -596,12 +689,6 @@ export class ToolBridgeHub {
       }
       return { held: false };
     }
-    const choice = context.toolChoice;
-    if (choice === "none")
-      return { held: false, refusal: failureResult("本轮 tool_choice=none，不允许调用工具。请直接用文本回答。") };
-    const forced = forcedToolName(choice);
-    if (forced && mapped.tool.name !== forced)
-      return { held: false, refusal: failureResult(`本轮 tool_choice 指定了 ${forced}，不能调用 ${mapped.tool.name}。`) };
     if (context.parallel === false && context.pending.size > 0)
       return { held: false, refusal: failureResult("parallel_tool_calls=false，本轮只发一个调用。") };
     const built = buildClientCall(handler, params, mapped.tool);
@@ -697,7 +784,7 @@ export class ToolBridgeHub {
     const pending = this.pendingByCall.get(toolCallId);
     if (!pending || pending.jamId !== jamId)
       return false;
-    this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content ?? "", result?.isError === true));
+    this.finish(pending, shapeClientResult(pending.handler, pending.params, result?.content, result?.isError, pending.call));
     return true;
   }
   fail(jamId, toolCallId, message) {

@@ -6,7 +6,7 @@ import { DeviceUseCase } from "./device.mjs";
 import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
 import { SharedInflight } from "./shared-inflight.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
-import { forcedToolName, isBridgeableHandler, nativeToolCode, parseClientTools, rewriteCapyTools } from "./tool-bridge.mjs";
+import { allowedClientTools, isBridgeableHandler, nativeToolCode, parseClientTools, resolveClientCall, rewriteCapyTools } from "./tool-bridge.mjs";
 import { stripToolCallsEnvelopes } from "./tool-sniff.mjs";
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
@@ -47,7 +47,7 @@ export class ChatUseCase {
       return null;
     const context = hub.register(jamId, {
       clientTools,
-      toolChoice: request.toolChoice,
+      toolChoice: request.toolChoice ?? "auto",
       parallel: request.parallelToolCalls !== false,
       onTimeout: () => {
         this.options.nativeToolGuard?.unblock(jamId);
@@ -104,6 +104,7 @@ export class ChatUseCase {
     const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
     const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
     const clientTools = parseClientTools(request.tools ?? []);
+    const allowed = allowedClientTools(clientTools, request.toolChoice);
     const clientToolNames = new Set(clientTools.map((tool) => tool.name));
     const toolBridge = clientToolNames.size > 0;
     const nativeToolGuard = this.options.nativeToolGuard;
@@ -501,9 +502,26 @@ export class ChatUseCase {
     const adsWaitTimeoutMs = Math.max(50, Number(this.options.adsWaitTimeoutMs ?? DEFAULT_ADS_WAIT_TIMEOUT_MS));
     const adsRetryIntervalMs = Math.max(10, Number(this.options.adsRetryIntervalMs ?? DEFAULT_ADS_RETRY_INTERVAL_MS));
     const adsKeepaliveMs = Math.max(10, Number(this.options.adsKeepaliveMs ?? DEFAULT_ADS_KEEPALIVE_MS));
+    let adsPage;
+    const openAdsPage = (jamId, url, error, wait = false) => {
+      if (!url || run.signal?.aborted) return false;
+      let signal = run.signal;
+      if (wait) {
+        adsPage = new AbortController();
+        signal = signal ? AbortSignal.any([signal, adsPage.signal]) : adsPage.signal;
+      }
+      try {
+        return this.options.onAdsRequired?.({
+          jamId, url, error, account, signal,
+          timeoutMs: adsWaitTimeoutMs,
+        }, session.clerk?.clientJwt) === true;
+      } catch {
+        return false;
+      }
+    };
     const finishWithError = async function* (error, adsOptions = {}) {
       const activeJamId = thread?.id || entry?.jamId || "";
-      const surfaced = enhanceAdsError(error, activeJamId, this.options.onAdsRequired, {
+      const surfaced = enhanceAdsError(error, activeJamId, openAdsPage, {
         ...adsOptions,
         resolveUrl: resolveThreadUrl,
       });
@@ -584,7 +602,7 @@ export class ChatUseCase {
       } catch (error) {
         if (isAdsGateError(error) && waitOnAdsEnabled() && !run.signal?.aborted) {
           const url = resolveThreadUrl(entry.jamId);
-          const opened = openAdsPage(this.options.onAdsRequired, entry.jamId, url, error);
+          const opened = openAdsPage(entry.jamId, url, error, true);
           const startedAt = this.options.clock.now();
           const deadline = startedAt + adsWaitTimeoutMs;
           this.options.logger?.event?.("ads_wait_start", {
@@ -630,6 +648,7 @@ export class ChatUseCase {
             }
           }
           if (sent) {
+            adsPage?.abort();
             thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
           } else {
             const waitedMs = this.options.clock.now() - startedAt;
@@ -860,6 +879,7 @@ export class ChatUseCase {
       let adsRetrying = false;
       const logAdsResumed = () => {
         if (adsStartedAt > 0 && adsAttempts > 0) {
+          adsPage?.abort();
           this.options.logger?.event?.("ads_wait_resumed", {
             jamId: thread.id,
             waitedMs: this.options.clock.now() - adsStartedAt,
@@ -874,7 +894,7 @@ export class ChatUseCase {
           adsStartedAt = this.options.clock.now();
           adsDeadline = adsStartedAt + adsWaitTimeoutMs;
           const url = resolveThreadUrl(thread.id);
-          adsOpened = openAdsPage(this.options.onAdsRequired, thread.id, url, adsError);
+          adsOpened = openAdsPage(thread.id, url, adsError, true);
           this.options.logger?.event?.("ads_wait_start", {
             jamId: thread.id,
             url,
@@ -1056,10 +1076,7 @@ export class ChatUseCase {
               if (heldToolEmitted || request.toolChoice === "none")
                 continue;
               abandonThread = true;
-              const call = nativeToolCallOf(event.name, event.input, clientToolNames);
-              const forced = forcedToolName(request.toolChoice);
-              if (call && forced && call.name !== forced)
-                continue;
+              const call = nativeToolCallOf(event.name, event.input, allowed);
               if (call) {
                 if (!await interruptThread())
                   guardSticky = true;
@@ -1101,7 +1118,7 @@ export class ChatUseCase {
                 continue;
               }
               abandonThread = true;
-              const call = nativeToolCallOf(event.name, event.input, clientToolNames);
+              const call = nativeToolCallOf(event.name, event.input, allowed);
               if (call) {
                 if (!await interruptThread())
                   guardSticky = true;
@@ -1371,6 +1388,8 @@ export class ChatUseCase {
       }
       release({ touch: false });
       throw error;
+    } finally {
+      adsPage?.abort();
     }
   }
   async threadState(jwt, orgId, jamId, signal, clientId = "", maxAttempts = 10) {
@@ -1590,31 +1609,22 @@ async function* waitWithKeepalive(totalMs, keepaliveMs, signal) {
   }
   return !signal?.aborted;
 }
-function openAdsPage(onAdsRequired, jamId, url, error) {
-  if (!url)
-    return false;
-  try {
-    return onAdsRequired?.({ jamId, url, error }) === true;
-  } catch {
-    return false;
-  }
-}
-function enhanceAdsError(error, jamId, onAdsRequired, options = {}) {
+function enhanceAdsError(error, jamId, openAdsPage, options = {}) {
   if (!isAdsGateError(error))
     return error;
   const resolveUrl = typeof options.resolveUrl === "function" ? options.resolveUrl : threadUrl;
   const url = jamId ? resolveUrl(jamId) : "";
   const opened = options.alreadyOpened === true
     ? options.opened === true
-    : openAdsPage(onAdsRequired, jamId, url, error);
+    : openAdsPage(jamId, url, error);
   const waitedSec = options.waitedMs > 0 ? Math.max(1, Math.round(options.waitedMs / 1000)) : 0;
   const base = waitedSec > 0
     ? opened
-      ? `Capy 免费广告模型已自动打开浏览器并等待 ${waitedSec}s，但广告尚未加载完成；加载完广告后请重试，或切换其他模型`
+      ? `Capy 免费广告模型已尝试在后台加载线程页并等待 ${waitedSec}s，广告仍未加载完成。请打开线程链接完成加载后重试，或切换其他模型`
       : `Capy 免费广告模型已等待 ${waitedSec}s，但广告尚未加载完成；请在网页或桌面端打开该线程加载广告后重试，或切换其他模型`
     : opened
-      ? "Capy 免费广告模型需要先在网页或桌面端加载广告（已自动打开浏览器，加载完成后重试即可），或切换其他模型"
-      : "Capy 免费广告模型需要先在网页或桌面端打开该线程加载广告后再重试，或切换其他模型（可在 Magpie 插件选项开启「广告校验触发时打开线程页」或「广告拦截时等待并自动续跑」）";
+      ? "Capy 免费广告模型已请求在后台加载线程页。请稍后重试，或打开线程链接手动完成广告加载"
+      : "Capy 免费广告模型需要先在网页或桌面端打开该线程加载广告后再重试，或切换其他模型（可在 Magpie 插件选项开启「广告校验触发时后台打开线程页」或「广告拦截时等待并自动续跑」）";
   const nextMessage = url ? `${base}\n线程链接: ${url}` : base;
   return new CapyError("upstream_error", nextMessage, {
     status: 403,
@@ -1628,18 +1638,18 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 const NATIVE_TOOL_LIMIT = 5;
-function nativeToolCallOf(name, input, clientToolNames) {
+function nativeToolCallOf(name, input, tools) {
   const params = input && typeof input === "object" && !Array.isArray(input) ? input : {};
-  if (name === "execute" && clientToolNames.has("execute")) {
+  const execute = tools.some((tool) => tool.name === "execute");
+  if (name === "execute" && execute) {
     const code = typeof params.code === "string" ? rewriteCapyTools(params.code) : "";
     if (!code.trim())
       return null;
     return { name: "execute", arguments: JSON.stringify({ ...params, code }) };
   }
-  if (clientToolNames.has(name))
-    return { name, arguments: JSON.stringify(params) };
-  if (!clientToolNames.has("execute"))
-    return null;
+  const mapped = resolveClientCall(name, params, tools);
+  if (mapped || !execute || tools.some((tool) => tool.name === name))
+    return mapped;
   const code = nativeToolCode(name, params);
   return code ? { name: "execute", arguments: JSON.stringify({ code }) } : null;
 }

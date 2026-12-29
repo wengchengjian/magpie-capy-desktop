@@ -170,6 +170,8 @@ function convertToolChoice(value) {
     return value;
   if (!isRecord(value))
     return undefined;
+  if (value.type === "allowed_tools")
+    return value;
   if (value.type === "function") {
     const name = typeof value.name === "string"
       ? value.name

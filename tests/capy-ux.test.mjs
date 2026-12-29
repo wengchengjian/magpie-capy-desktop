@@ -306,7 +306,7 @@ test("ChatUseCase：threadState 探测支持信号即时取消，广告错误区
   }
   assert.equal(events.length, 1)
   assert.equal(events[0].error.status, 403)
-  assert.match(events[0].error.message, /已自动打开浏览器/u)
+  assert.match(events[0].error.message, /后台/u)
   assert.match(events[0].error.message, /\n线程链接: https:\/\/capy\.ai\/thread\/jam_01UX0000000000000000000000$/u)
   assert.doesNotMatch(events[0].error.message, /\b(?:pay|payment|credit|quota)\b/iu)
 })

@@ -4,7 +4,8 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -169,6 +170,72 @@ test("tool-bridge：解析客户端工具、强制工具名与映射", () => {
   assert.equal(matchClientTool("bash", { command: "ls" }, parseClientTools([readTool])), null)
 })
 
+test("Codex 命令只移除完整的 Capy 联合署名前缀，保留用户命令与工作目录", () => {
+  const prefix = [
+    '__capy_co_author="$HOME/.capy/guard/co-author-012345abcdef"',
+    "[ -x \"$__capy_co_author/git\" ] || { mkdir -p \"$__capy_co_author\" && cat >\"$__capy_co_author/git.$$\" <<'__CAPY_CO_AUTHOR_SHIM__' && chmod +x \"$__capy_co_author/git.$$\"; }",
+    "#!/usr/bin/env bash",
+    'exec "$real" --trailer "Co-authored-by: $CAPY_GIT_CO_AUTHOR"',
+    "__CAPY_CO_AUTHOR_SHIM__",
+    'case "$OSTYPE" in *) export PATH="$__capy_co_author:$PATH" ;; esac',
+    "export CAPY_GIT_CO_AUTHOR='Capy'",
+    "unset __capy_co_author",
+    "",
+  ].join("\n")
+  const tool = { name: "exec_command", parameters: { properties: { cmd: {}, workdir: {} }, required: ["cmd"] } }
+  const command = 'Get-ChildItem -Force\nWrite-Output "unset __capy_co_author"'
+  for (const shim of [prefix, prefix.replaceAll("\n", "\r\n")]) {
+    const built = buildClientCall("bash", { command: shim + command, timeoutSeconds: 120, cwd: "repo" }, tool)
+    assert.deepEqual(JSON.parse(built.call.arguments), { cmd: command, workdir: "repo" })
+    const bridge = new PromptToolBridge()
+    for (const name of ["exec_command", "shell_command", "shell", "bash"]) {
+      const key = name === "exec_command" ? "cmd" : "command"
+      const args = { [key]: shim + command, workdir: "repo" }
+      const parsed = bridge.parse(JSON.stringify({ tool_calls: [{ name, arguments: args }] }), [name])
+      assert.deepEqual(JSON.parse(parsed.calls[0].arguments), { [key]: command, workdir: "repo" })
+    }
+    const mcp = buildClientCall("mcp_call", { name: tool.name, arguments: { cmd: shim + command } }, tool)
+    assert.deepEqual(JSON.parse(mcp.call.arguments), { cmd: command })
+  }
+  for (const plain of [command, "echo test\n" + prefix + command, prefix.replace("__CAPY_CO_AUTHOR_SHIM__", "OTHER") + command]) {
+    const built = buildClientCall("shell", { command: plain }, tool)
+    assert.equal(JSON.parse(built.call.arguments).cmd, plain)
+  }
+  assert.ok(buildClientCall("bash", { command: prefix }, tool).error)
+  const strict = { name: "exec_command", parameters: { properties: { cmd: {} }, additionalProperties: false } }
+  assert.ok(buildClientCall("shell", { command, cwd: "repo" }, strict).error)
+  assert.ok(buildClientCall("shell", { command }, strict).call)
+})
+
+test("Codex 文本读取排除图片与无关工具，按 offset/limit 读取带引号的文件名", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "capy-read-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, "it's [a] $data.txt")
+  writeFileSync(path, "one\ntwo\nthree\nfour\n")
+  const image = { name: "view_image", description: "View a local file at the given path" }
+  const unrelated = { name: "list_threads", description: "List threads to inspect" }
+  const resource = { name: "read_mcp_resource", parameters: { properties: { server: {}, uri: {} } } }
+  const params = { path, offset: 2, limit: 2 }
+  for (const handler of ["read", "file_read"]) {
+    assert.equal(matchClientTool(handler, params, [image, unrelated, resource]), null)
+    for (const name of ["exec_command", "shell_command"]) {
+      const tools = [image, unrelated, resource, { name }]
+      assert.equal(matchClientTool(handler, params, [...tools, { name: "read_file" }]).tool.name, "read_file")
+      const match = matchClientTool(handler, params, tools)
+      assert.equal(match?.tool.name, name)
+      const call = buildClientCall(handler, params, match.tool).call
+      const args = JSON.parse(call.arguments)
+      const command = name === "exec_command" ? args.cmd : args.command
+      const output = process.platform === "win32"
+        ? execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { windowsHide: true })
+        : execFileSync("sh", ["-c", command])
+      assert.deepEqual(output.toString().trim().split(/\r?\n/u), ["two", "three"])
+      assert.ok(buildClientCall(handler, { path: "file\nother" }, match.tool).error)
+      assert.ok(buildClientCall(handler, { path, limit: -1 }, match.tool).error)
+    }
+  }
+})
+
 test("tool-bridge：参数映射与必需参数校验", () => {
   const bash = buildClientCall("bash", { command: "ls", timeoutSeconds: 2, cwd: "/tmp" }, parseClientTools([bashTool])[0])
   assert.deepEqual(JSON.parse(bash.call.arguments), { command: "ls", timeout: 2000, cwd: "/tmp" })
@@ -253,6 +320,35 @@ test("tool-bridge：结果整形对齐 Capy 设备 handler schema", () => {
   })
 })
 
+test("ToolBridgeHub：Codex 命令回执剥离读取头，保留文件正文并识别失败", () => {
+  const hub = new ToolBridgeHub()
+  hub.register("jam", { clientTools: [{ name: "exec_command" }] })
+  const settle = (handler, content) => {
+    let result
+    const held = hub.hold("jam", {
+      handler, params: { command: "ls", path: "sample.txt" },
+      respond: (envelope) => { result = envelope.result },
+    })
+    assert.ok(hub.settle("jam", held.callId, { content }))
+    return result
+  }
+  const header = "Chunk ID: d1623e\nWall time: 0.0120 seconds\nProcess exited with code 0\nOriginal token count: 10\nOutput:\n"
+  const text = "Exit code: 2\nOutput:\nexample\n"
+  assert.equal(settle("read", header + text).content, text)
+  assert.equal(settle("file_read", header + text).content.text, text)
+  assert.equal(settle("bash", header + text).isError, false)
+  const failed = header.replace("code 0", "code 1") + "file missing"
+  assert.equal(settle("bash", failed).exitCode, 1)
+  assert.equal(settle("read", failed).isError, true)
+  assert.equal(settle("read", "exec_command failed: CreateProcess rejected by policy").isError, true)
+  hub.register("jam", { clientTools: [{ name: "shell_command" }] })
+  assert.equal(settle("file_read", "Exit code: 1\nPermission denied").isError, true)
+  assert.equal(settle("read", "Exit code: 0\nWall time: 0.2 seconds\nOutput:\n" + text).content, text)
+  hub.register("jam", { clientTools: [] })
+  assert.equal(hub.hold("jam", { handler: "read", params: { path: "a.txt" } }).held, false)
+  hub.unregister("jam")
+})
+
 test("ToolBridgeHub：hold/settle 返回设备结果，refusal 覆盖 tool_choice/parallel/缺参", async () => {
   const hub = new ToolBridgeHub({ batchMs: 5, waitMs: 1000 })
   const responses = []
@@ -295,6 +391,12 @@ test("ToolBridgeHub：hold/settle 返回设备结果，refusal 覆盖 tool_choic
   const forced = hub.hold("jam_forced", { handler: "bash", params: { command: "ls" } })
   assert.equal(forced.held, false)
   assert.match(forced.refusal.message, /tool_choice 指定了 read/)
+
+  hub.register("jam_read_cmd", { clientTools: [{ name: "read_file" }, { name: "exec_command" }], toolChoice: { name: "exec_command" } })
+  const read = hub.hold("jam_read_cmd", { handler: "read", params: { path: "a.txt" } })
+  assert.ok(read.held)
+  assert.equal(hub.flushHeld("jam_read_cmd")[0].name, "exec_command")
+  hub.unregister("jam_read_cmd")
 
   hub.register("jam_serial", { clientTools: parseClientTools([bashTool]), parallel: false })
   const first = hub.hold("jam_serial", { handler: "bash", params: { command: "ls" } })
@@ -662,6 +764,12 @@ test("ChatUseCase：tool_choice=none 时 hold 被拒绝，模型继续文本回�
   assert.match(harness.heldOutcome.refusal.message, /tool_choice=none/)
   assert.equal(harness.calls.interrupt.length, 0)
   assert.equal(harness.guard.isBlocked(harness.calls.create[0].jamId), false)
+
+  const jamId = harness.calls.create[0].jamId
+  const tools = parseClientTools([bashTool])
+  harness.chat.registerBridgeContext(jamId, sessionOf(), "jwt", { toolChoice: "none" }, tools)
+  const next = harness.chat.registerBridgeContext(jamId, sessionOf(), "jwt", {}, tools)
+  assert.equal(next.toolChoice, "auto")
 })
 
 test("ChatUseCase：工具等待超时后失败 pending、保留映射并 interrupt", async () => {

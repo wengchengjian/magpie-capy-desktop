@@ -220,6 +220,12 @@
 
 查找 Chrome / Edge / Chromium / Brave（可用 `MAGPIE_CAPY_BROWSER` 指定），以临时 profile 启动 `--remote-debugging-port=0`，通过 CDP 读取 `window.Clerk.session.id`、`window.Clerk.user.id`、`__client` Cookie 与已选组织；结束后关闭浏览器并删除临时 profile。
 
+### 后台加载线程页
+
+`open-on-ads` 和 `wait-on-ads` 首次触发时启动静音无头 Chromium，后续请求复用同一插件实例的浏览器进程。插件通过独立管道控制浏览器，每个线程页使用隔离的临时上下文。打开官方线程页前，插件将当前账号的 `__client` 作为仅限 `clerk.capy.ai` 的 Secure、HttpOnly 会话 Cookie 写入该上下文。
+
+同账号、同线程的活动页面在 60 秒内去重。续跑、取消或超时后释放页面，插件退出时关闭浏览器并清理临时目录。浏览器意外退出后，下次触发会重新启动。需要手动操作时可使用错误消息里的线程链接。
+
 ### 两框 Cookie 登录
 
 第一框粘贴发往 `clerk.capy.ai` 的完整 Cookie 请求头（必须含 `__client`），第二框粘贴 `__session` 值或 Clerk session id；支持 Cookie-Editor JSON 导出。若 Cookie 里没有 sessionId，调用 Clerk `GET /v1/client?_is_native=1&__clerk_api_version=2026-08-20&_clerk_js_version=6.43.1` 取 active 会话。`x-capy-client-id` 不再使用 Clerk `__client` JWT 的 `id`，而是每账号生成 32 位十六进制并持久化。
@@ -291,10 +297,10 @@
 | `MAGPIE_CAPY_STATE_DIR` | 设备状态目录 |
 | `MAGPIE_CAPY_DEVICE_NAME` | 设备显示名 |
 | `MAGPIE_CAPY_WORKTREE_BASE` | 无头设备 worktree 根目录 |
-| `MAGPIE_CAPY_BROWSER` | 浏览器登录使用的浏览器可执行文件 |
+| `MAGPIE_CAPY_BROWSER` | 手动登录和后台加载线程页使用的 Chromium 可执行文件路径 |
 | `MAGPIE_CAPY_BASH` | `bash` 机器工具使用的 shell |
-| `MAGPIE_CAPY_OPEN_ON_ADS` | `1`/`true`/`on` 时在免费广告模型触发广告拦截后自动用系统默认浏览器打开当前线程页（也可在插件选项 `open-on-ads` 实时开关） |
-| `MAGPIE_CAPY_WAIT_ON_ADS` | `1`/`true`/`on` 时触发广告拦截后自动打开线程页并用 SSE `: keepalive` 保活等待，广告加载完成后自动在同一线程重试续跑（也可在插件选项 `wait-on-ads` 实时开关；可用 `MAGPIE_CAPY_ADS_WAIT_MS` / `MAGPIE_CAPY_ADS_RETRY_MS` 调整等待上限与重试间隔，默认 90s / 5s） |
+| `MAGPIE_CAPY_OPEN_ON_ADS` | `1`/`true`/`on` 时在免费广告模型触发广告校验后静默加载当前线程页（插件选项 `open-on-ads`） |
+| `MAGPIE_CAPY_WAIT_ON_ADS` | `1`/`true`/`on` 时静默加载线程页并用 SSE `: keepalive` 保活等待，加载完成后自动在同一线程重试续跑（插件选项 `wait-on-ads`）。可用 `MAGPIE_CAPY_ADS_WAIT_MS` / `MAGPIE_CAPY_ADS_RETRY_MS` 调整等待上限与重试间隔，默认 90s / 5s |
 
 ## 10. 参考源
 
