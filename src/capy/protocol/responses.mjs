@@ -488,6 +488,12 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
             return;
           }
           const event = step.value;
+          if (event.type === "keepalive") {
+            if (!lifecycle.enqueue(controller, UTF8_ENCODER.encode(": keepalive\n\n"))) {
+              await lifecycle.abort(controller);
+            }
+            return;
+          }
           if (event.type === "reasoning") {
             if (!startReasoning()) {
               await lifecycle.abort(controller);

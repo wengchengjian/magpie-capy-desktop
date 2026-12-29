@@ -82,6 +82,8 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
     if (step.done)
       return asText();
     const event = step.value;
+    if (event.type === "keepalive")
+      continue;
     buffered.push(event);
     if (event.type === "delta" && event.fallback === true)
       return asText();
@@ -158,7 +160,7 @@ export async function* sniffToolStream(events, allowedNames, limitBytes = SNIFF_
         yield event;
         continue;
       }
-      if (event.type === "reasoning") {
+      if (event.type === "reasoning" || event.type === "keepalive") {
         yield event;
         continue;
       }
@@ -491,6 +493,10 @@ export async function* sanitizeMessageUserStream(events, options = {}) {
         return;
       }
       const event = step.value;
+      if (event.type === "keepalive") {
+        yield event;
+        continue;
+      }
       if (event.type === "reasoning") {
         reasoningFilter.append(event.text);
         yield* reasoningFilter.process(false);

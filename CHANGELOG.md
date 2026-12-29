@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.27 — 2026-12-29
+
+**支持广告拦截真实弹窗 + SSE 保活等待 + 长程任务同线程自动续跑**
+
+- 新增置顶插件选项 `wait-on-ads`（「广告拦截时等待并自动续跑」，默认关闭；亦支持 `MAGPIE_CAPY_WAIT_ON_ADS=1` 与 `MAGPIE_CAPY_ADS_WAIT_MS` / `MAGPIE_CAPY_ADS_RETRY_MS` / `MAGPIE_CAPY_ADS_KEEPALIVE_MS`）：开启后会自动联动打开真实默认浏览器线程页，无需额外再开 `open-on-ads`。
+- 全链路支持 SSE `: keepalive` 保活帧：`ChatUseCase`、`sanitizeMessageUserStream`、`sniffToolStream`、`encodeChatStream`（`/v1/chat/completions`）与 `encodeResponsesStream`（`/v1/responses`）透传并输出标准 SSE 注释保活帧，等待广告加载期间保持长连接不断开，不破坏工具嗅探与思考流。
+- 实现广告拦截后同线程自动续跑：覆盖复用线程 `sendMessage`、实时流 `realtime` 与公共 SSE 兜底三条路径（仅在尚未输出正文/工具前介入，避免重复内容）；等待期间定期保活、重试前 `forceRefresh` 刷新 JWT 并按同 `jamId` 自动续跑；超时不重复弹窗并回落 `403 upstream_error`（带等待时长提示与独立线程链接），客户端取消时 0ms 即时退出。
+- 新增 `tests/capy-ads-resume.test.mjs`（4 条，总计 667 条测试）与真实浏览器弹窗播放广告续跑实测脚本 `scripts/smoke-ads-resume.mjs`，并同步更新 `docs/internals.md`。
+
 ## 0.3.26 — 2026-12-29
 
 **优化额度卡片展示与路由权重：消除免费广告账号「已用 100% · 几乎用尽 / 余额未知」误报，缩短显示名避免顶行截断**

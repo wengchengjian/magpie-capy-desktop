@@ -294,6 +294,7 @@
 | `MAGPIE_CAPY_BROWSER` | 浏览器登录使用的浏览器可执行文件 |
 | `MAGPIE_CAPY_BASH` | `bash` 机器工具使用的 shell |
 | `MAGPIE_CAPY_OPEN_ON_ADS` | `1`/`true`/`on` 时在免费广告模型触发广告拦截后自动用系统默认浏览器打开当前线程页（也可在插件选项 `open-on-ads` 实时开关） |
+| `MAGPIE_CAPY_WAIT_ON_ADS` | `1`/`true`/`on` 时触发广告拦截后自动打开线程页并用 SSE `: keepalive` 保活等待，广告加载完成后自动在同一线程重试续跑（也可在插件选项 `wait-on-ads` 实时开关；可用 `MAGPIE_CAPY_ADS_WAIT_MS` / `MAGPIE_CAPY_ADS_RETRY_MS` 调整等待上限与重试间隔，默认 90s / 5s） |
 
 ## 10. 参考源
 
