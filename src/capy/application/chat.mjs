@@ -1296,7 +1296,6 @@ function sleepWithSignal(ms, signal) {
       signal?.removeEventListener?.("abort", onAbort);
       resolve(true);
     }, Math.max(1, ms));
-    timer.unref?.();
     signal?.addEventListener?.("abort", onAbort, { once: true });
   });
 }

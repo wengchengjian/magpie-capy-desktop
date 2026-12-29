@@ -378,7 +378,6 @@ export class ConversationRegistry {
         signal.addEventListener("abort", onAbort, { once: true });
       }
       let timer = setTimeout(wake, Math.max(1, remainingMs));
-      timer.unref?.();
       queue.add(wake);
     });
   }
