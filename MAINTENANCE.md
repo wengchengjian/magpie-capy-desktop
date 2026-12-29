@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.26` |
+| 当前版本 | `0.3.27` |
 | provider id | `capy` |
 | 显示名 | `Capy 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.14.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -16,16 +16,22 @@
 ## 二、当前状态（2026-12-29）
 
 ```text
-功能分支    feat/quota-card-ux
-版本        0.3.26
+功能分支    feat/ads-wait-resume
+版本        0.3.27
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.14.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 53 个协议实现） |
-| `tests/` | 48 个 / 663 条（`node --test` 全过） |
+| `tests/` | 49 个 / 667 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
+
+0.3.27 本地验证
+
+- 667 项测试通过（较 0.3.26 新增 4 条广告拦截保活续跑集成测试 `tests/capy-ads-resume.test.mjs`），覆盖多轮长程任务（含工具调用）命中 `ads_required` 后自动弹窗、SSE `: keepalive` 保活、刷新 JWT 自动续跑、`sendMessage` 阶段续跑、超时/中止安全边界及 `CapyAuthPlugin` 实时开关 `wait-on-ads`。
+- 已运行 `node scripts/smoke-ads-resume.mjs --ad-ms=2000` 实测真实默认浏览器弹出广告页、连续 SSE `: keepalive` 保活、广告播放完成后同线程自动续跑完 3 阶段长程任务（3.09s 退出 0）。
+- 插件检查（45/45）、文档检查（4/4）、错误码、UA、隐私扫描、评分卡与打包预演全过。
 
 0.3.26 本地验证
 

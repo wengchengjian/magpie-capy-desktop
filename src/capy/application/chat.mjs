@@ -12,6 +12,10 @@ const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
 const STALE_PROBE_MS = 90_000;
 const MAX_CONSECUTIVE_BUSY_PROBES = 3;
+const DEFAULT_ADS_WAIT_TIMEOUT_MS = 90_000;
+const DEFAULT_ADS_RETRY_INTERVAL_MS = 5_000;
+const DEFAULT_ADS_KEEPALIVE_MS = 5_000;
+const ADS_CONTINUATION_PROMPT = "请继续完成刚才的任务。";
 
 export class ChatUseCase {
   options;
@@ -94,7 +98,7 @@ export class ChatUseCase {
     } catch {}
   }
   async* stream(session, request, run = {}) {
-    const jwt = await this.sessionJwt(session, run.signal);
+    let jwt = await this.sessionJwt(session, run.signal);
     const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
     const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
@@ -486,9 +490,23 @@ export class ChatUseCase {
         finalizeThread(false, true);
       }
     };
-    const finishWithError = async function* (error) {
+    const resolveThreadUrl = (jamId) => {
+      if (!jamId)
+        return "";
+      if (typeof this.options.threadUrl === "function")
+        return this.options.threadUrl(jamId);
+      return threadUrl(jamId);
+    };
+    const waitOnAdsEnabled = () => Boolean(run.waitOnAds ?? this.options.isWaitOnAdsEnabled?.());
+    const adsWaitTimeoutMs = Math.max(50, Number(this.options.adsWaitTimeoutMs ?? DEFAULT_ADS_WAIT_TIMEOUT_MS));
+    const adsRetryIntervalMs = Math.max(10, Number(this.options.adsRetryIntervalMs ?? DEFAULT_ADS_RETRY_INTERVAL_MS));
+    const adsKeepaliveMs = Math.max(10, Number(this.options.adsKeepaliveMs ?? DEFAULT_ADS_KEEPALIVE_MS));
+    const finishWithError = async function* (error, adsOptions = {}) {
       const activeJamId = thread?.id || entry?.jamId || "";
-      const surfaced = enhanceAdsError(error, activeJamId, this.options.onAdsRequired);
+      const surfaced = enhanceAdsError(error, activeJamId, this.options.onAdsRequired, {
+        ...adsOptions,
+        resolveUrl: resolveThreadUrl,
+      });
       await ensureInterrupted();
       finalizeOnError();
       yield { type: "error", error: surfaced };
@@ -543,15 +561,15 @@ export class ChatUseCase {
           this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
         thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
       } else {
-      if (toolBridgeActive) {
-        toolBridgeHub.failAll(entry.jamId, "调用方没有回传工具结果，请重新发起。");
-        this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
-      } else if (toolBridge) {
-        nativeToolGuard?.block(entry.jamId, nativeToolBlockReason);
-      } else {
-        nativeToolGuard?.unblock(entry.jamId);
-      }
-      try {
+      const sendToReused = async () => {
+        if (toolBridgeActive) {
+          toolBridgeHub.failAll(entry.jamId, "调用方没有回传工具结果，请重新发起。");
+          this.registerBridgeContext(entry.jamId, session, jwt, request, clientTools, nativeToolBlockReason);
+        } else if (toolBridge) {
+          nativeToolGuard?.block(entry.jamId, nativeToolBlockReason);
+        } else {
+          nativeToolGuard?.unblock(entry.jamId);
+        }
         await this.options.app.sendMessage(jwt, session.orgId, entry.jamId, {
           text: prompt,
           modelId,
@@ -559,8 +577,76 @@ export class ChatUseCase {
           ...run.files && run.files.length > 0 ? { files: run.files } : {},
           clientKey: this.options.ids.uuid(),
         }, run.signal, session.clientId);
+      };
+      try {
+        await sendToReused();
         thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
       } catch (error) {
+        if (isAdsGateError(error) && waitOnAdsEnabled() && !run.signal?.aborted) {
+          const url = resolveThreadUrl(entry.jamId);
+          const opened = openAdsPage(this.options.onAdsRequired, entry.jamId, url, error);
+          const startedAt = this.options.clock.now();
+          const deadline = startedAt + adsWaitTimeoutMs;
+          this.options.logger?.event?.("ads_wait_start", {
+            jamId: entry.jamId,
+            url,
+            opened,
+            timeoutMs: adsWaitTimeoutMs,
+            stage: "send_message",
+          });
+          let sent = false;
+          let lastError = error;
+          let attempts = 0;
+          while (!sent) {
+            const remainingMs = deadline - this.options.clock.now();
+            if (remainingMs <= 0)
+              break;
+            const alive = yield* waitWithKeepalive(Math.min(adsRetryIntervalMs, remainingMs), adsKeepaliveMs, run.signal);
+            if (!alive)
+              throw new DOMException("Aborted", "AbortError");
+            attempts += 1;
+            jwt = await this.sessionJwt(session, run.signal, { forceRefresh: true });
+            try {
+              await sendToReused();
+              sent = true;
+              this.options.logger?.event?.("ads_wait_resumed", {
+                jamId: entry.jamId,
+                waitedMs: this.options.clock.now() - startedAt,
+                attempts,
+                stage: "send_message",
+              });
+            } catch (retryError) {
+              if (isAbort(retryError) || run.signal?.aborted)
+                throw retryError;
+              if (isAdsGateError(retryError)) {
+                lastError = retryError;
+                continue;
+              }
+              if (toolBridgeActive)
+                toolBridgeHub.unregister(entry.jamId, "发送消息失败");
+              if (toolBridge)
+                nativeToolGuard?.unblock(entry.jamId);
+              throw retryError;
+            }
+          }
+          if (sent) {
+            thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
+          } else {
+            const waitedMs = this.options.clock.now() - startedAt;
+            this.options.logger?.event?.("ads_wait_timeout", {
+              jamId: entry.jamId,
+              waitedMs,
+              attempts,
+              stage: "send_message",
+            });
+            if (toolBridgeActive)
+              toolBridgeHub.unregister(entry.jamId, "广告等待超时");
+            if (toolBridge)
+              nativeToolGuard?.unblock(entry.jamId);
+            yield* finishWithError(lastError, { alreadyOpened: true, opened, waitedMs });
+            return;
+          }
+        } else {
         if (toolBridgeActive)
           toolBridgeHub.unregister(entry.jamId, "发送消息失败");
         if (toolBridge)
@@ -597,6 +683,7 @@ export class ChatUseCase {
           prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
         } else {
           throw error;
+        }
         }
       }
       }
@@ -766,6 +853,112 @@ export class ChatUseCase {
       }
     }
     try {
+      let adsStartedAt = 0;
+      let adsDeadline = 0;
+      let adsOpened = false;
+      let adsAttempts = 0;
+      let adsRetrying = false;
+      const logAdsResumed = () => {
+        if (adsStartedAt > 0 && adsAttempts > 0) {
+          this.options.logger?.event?.("ads_wait_resumed", {
+            jamId: thread.id,
+            waitedMs: this.options.clock.now() - adsStartedAt,
+            attempts: adsAttempts,
+            stage: "stream",
+          });
+          adsStartedAt = 0;
+        }
+      };
+      const waitAndResendForAds = async function* (adsError) {
+        if (!adsStartedAt) {
+          adsStartedAt = this.options.clock.now();
+          adsDeadline = adsStartedAt + adsWaitTimeoutMs;
+          const url = resolveThreadUrl(thread.id);
+          adsOpened = openAdsPage(this.options.onAdsRequired, thread.id, url, adsError);
+          this.options.logger?.event?.("ads_wait_start", {
+            jamId: thread.id,
+            url,
+            opened: adsOpened,
+            timeoutMs: adsWaitTimeoutMs,
+            stage: "stream",
+          });
+        }
+        let lastError = adsError;
+        while (true) {
+          const remainingMs = adsDeadline - this.options.clock.now();
+          if (remainingMs <= 0) {
+            const waitedMs = this.options.clock.now() - adsStartedAt;
+            this.options.logger?.event?.("ads_wait_timeout", {
+              jamId: thread.id,
+              waitedMs,
+              attempts: adsAttempts,
+              stage: "stream",
+            });
+            return { ok: false, error: lastError, waitedMs, alreadyOpened: true, opened: adsOpened };
+          }
+          const alive = yield* waitWithKeepalive(Math.min(adsRetryIntervalMs, remainingMs), adsKeepaliveMs, run.signal);
+          if (!alive)
+            throw new DOMException("Aborted", "AbortError");
+          adsAttempts += 1;
+          jwt = await this.sessionJwt(session, run.signal, { forceRefresh: true });
+          if (toolBridgeSession) {
+            toolBridgeHub.closeSession(thread.id);
+            toolBridgeSession = null;
+          }
+          if (realtimeIterator) {
+            await realtimeIterator.return?.();
+            realtimeIterator = null;
+            realtimeFirst = null;
+          }
+          if (toolBridgeActive) {
+            toolBridgeHub.failAll(thread.id, "广告加载等待重试，重新发起本轮。");
+            this.registerBridgeContext(thread.id, session, jwt, request, clientTools, nativeToolBlockReason);
+          } else if (toolBridge) {
+            nativeToolGuard?.block(thread.id, nativeToolBlockReason);
+          }
+          const retryText = prompt || ADS_CONTINUATION_PROMPT;
+          try {
+            await this.options.app.sendMessage(jwt, session.orgId, thread.id, {
+              text: retryText,
+              modelId,
+              ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
+              ...run.files && run.files.length > 0 ? { files: run.files } : {},
+              clientKey: this.options.ids.uuid(),
+            }, run.signal, session.clientId);
+          } catch (sendError) {
+            if (isAbort(sendError) || run.signal?.aborted)
+              throw sendError;
+            if (isAdsGateError(sendError)) {
+              lastError = sendError;
+              continue;
+            }
+            return { ok: false, error: sendError, waitedMs: 0, alreadyOpened: false, opened: false };
+          }
+          adsRetrying = true;
+          if (toolBridgeActive && realtime) {
+            toolBridgeSession = toolBridgeHub.sessionFor(thread.id, {
+              realtime,
+              token: jwt,
+              refreshToken: () => this.sessionJwt(session, run.signal, { forceRefresh: true }),
+              accountKey: account,
+            });
+          } else if (realtime) {
+            realtimeIterator = realtime.stream({
+              token: jwt,
+              refreshToken: () => this.sessionJwt(session, run.signal, { forceRefresh: true }),
+              jamId: thread.id,
+              accountKey: account,
+              signal: run.signal,
+            })[Symbol.asyncIterator]();
+            realtimeFirst = realtimeIterator.next();
+            realtimeFirst.catch(() => {});
+          }
+          return { ok: true };
+        }
+      }.bind(this);
+
+      streamLoop: for (;;) {
+      let retryAdsError = null;
       if (realtime) {
         let emitted = false;
         let emittedText = false;
@@ -795,6 +988,7 @@ export class ChatUseCase {
           if (needsProbe)
             run.needsProbe = true;
           completedNormally = true;
+          logAdsResumed();
           finalizeThread();
           yield { type: "delta", text: fallbackReasoningText || reasoningText, fallback: true };
           yield { type: "done" };
@@ -810,9 +1004,17 @@ export class ChatUseCase {
           heldToolEmitted = true;
           run.needsProbe = true;
           completedNormally = true;
+          logAdsResumed();
           finalizeThread(true);
           yield { type: "tool", calls };
         };
+        const canRetryAds = (error) => isAdsGateError(error)
+          && !emitted
+          && !emittedText
+          && !heldToolEmitted
+          && Boolean(thread?.id)
+          && waitOnAdsEnabled()
+          && !run.signal?.aborted;
         let onToolBridgeAbort = null;
         if (toolBridgeSession && run.signal) {
           onToolBridgeAbort = () => {
@@ -862,6 +1064,7 @@ export class ChatUseCase {
                 if (!await interruptThread())
                   guardSticky = true;
                 completedNormally = true;
+                logAdsResumed();
                 finalizeThread();
                 yield { type: "tool", calls: [call] };
                 return;
@@ -903,6 +1106,7 @@ export class ChatUseCase {
                 if (!await interruptThread())
                   guardSticky = true;
                 completedNormally = true;
+                logAdsResumed();
                 finalizeThread();
                 yield { type: "tool", calls: [call] };
                 return;
@@ -918,6 +1122,7 @@ export class ChatUseCase {
             }
             if (event.type === "reasoning") {
               emitted = true;
+              logAdsResumed();
               reasoningText += event.text;
               yield event;
               continue;
@@ -925,6 +1130,7 @@ export class ChatUseCase {
             if (event.type === "delta") {
               emitted = true;
               emittedText = true;
+              logAdsResumed();
               yield event;
               continue;
             }
@@ -948,6 +1154,7 @@ export class ChatUseCase {
                 return;
               }
               completedNormally = true;
+              logAdsResumed();
               finalizeThread();
               yield event;
               return;
@@ -958,6 +1165,10 @@ export class ChatUseCase {
               if (isEmptyReplyError(failure) && promoteReasoning()) {
                 yield* finishWithReasoning(true);
                 return;
+              }
+              if (canRetryAds(failure)) {
+                retryAdsError = failure;
+                break;
               }
               yield* finishWithError(failure ?? new CapyError("upstream_error", "Capy 线程失败，但没有返回错误详情"));
               return;
@@ -970,12 +1181,27 @@ export class ChatUseCase {
               }
               if (isAccountSuspended(event.error))
                 this.options.device.noteSuspended?.(session);
+              if (canRetryAds(event.error)) {
+                retryAdsError = event.error;
+                break;
+              }
               yield* finishWithError(event.error);
               return;
             }
             yield event;
           }
           clearFallbackTimers();
+          if (retryAdsError) {
+            const res = yield* waitAndResendForAds(retryAdsError);
+            if (res.ok)
+              continue streamLoop;
+            yield* finishWithError(res.error, {
+              alreadyOpened: res.alreadyOpened,
+              opened: res.opened,
+              waitedMs: res.waitedMs,
+            });
+            return;
+          }
           if (emitted) {
             if (promoteReasoning()) {
               yield* finishWithReasoning();
@@ -986,11 +1212,12 @@ export class ChatUseCase {
               return;
             }
             completedNormally = true;
+            logAdsResumed();
             finalizeThread();
             yield { type: "done" };
             return;
           }
-          if (reused) {
+          if (reused || adsRetrying) {
             yield* finishWithError(new CapyError("upstream_unavailable", "实时流在完成前中断"));
             return;
           }
@@ -1002,13 +1229,24 @@ export class ChatUseCase {
             yield* finishWithReasoning(true);
             return;
           }
+          if (canRetryAds(error)) {
+            const res = yield* waitAndResendForAds(error);
+            if (res.ok)
+              continue streamLoop;
+            yield* finishWithError(res.error, {
+              alreadyOpened: res.alreadyOpened,
+              opened: res.opened,
+              waitedMs: res.waitedMs,
+            });
+            return;
+          }
           if (emitted) {
             if (isAccountSuspended(error))
               this.options.device.noteSuspended?.(session);
             yield* finishWithError(error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error }));
             return;
           }
-          if (reused) {
+          if (reused || adsRetrying) {
             yield* finishWithError(error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error }));
             return;
           }
@@ -1017,25 +1255,56 @@ export class ChatUseCase {
             run.signal.removeEventListener("abort", onToolBridgeAbort);
         }
       }
-      if (reused) {
+      if (reused && !adsRetrying) {
         yield* finishWithError(new CapyError("upstream_unavailable", "复用线程需要实时流"));
         return;
       }
       const normalizer = new PublicSseNormalizer;
+      let publicEmitted = false;
       for await (const frame of this.options.publicApi.streamThread(session.accessToken, thread.id, run.signal)) {
         for (const event of normalizer.push(frame)) {
           if (event.type === "error") {
+            if (isAdsGateError(event.error) && !publicEmitted && Boolean(thread?.id) && waitOnAdsEnabled() && !run.signal?.aborted) {
+              retryAdsError = event.error;
+              break;
+            }
             yield* finishWithError(event.error);
             return;
           }
+          if (event.type === "delta" || event.type === "reasoning") {
+            publicEmitted = true;
+            logAdsResumed();
+          }
           yield event;
         }
-        if (normalizer.completed)
+        if (retryAdsError || normalizer.completed)
           break;
+      }
+      if (retryAdsError) {
+        const res = yield* waitAndResendForAds(retryAdsError);
+        if (res.ok)
+          continue streamLoop;
+        yield* finishWithError(res.error, {
+          alreadyOpened: res.alreadyOpened,
+          opened: res.opened,
+          waitedMs: res.waitedMs,
+        });
+        return;
       }
       if (!normalizer.text && !normalizer.hasError) {
         const failure = await this.jamFailure(jwt, session.orgId, thread.id, run.signal, session.clientId);
         if (failure) {
+          if (isAdsGateError(failure) && !publicEmitted && Boolean(thread?.id) && waitOnAdsEnabled() && !run.signal?.aborted) {
+            const res = yield* waitAndResendForAds(failure);
+            if (res.ok)
+              continue streamLoop;
+            yield* finishWithError(res.error, {
+              alreadyOpened: res.alreadyOpened,
+              opened: res.opened,
+              waitedMs: res.waitedMs,
+            });
+            return;
+          }
           yield* finishWithError(failure);
           return;
         }
@@ -1044,6 +1313,7 @@ export class ChatUseCase {
       for (const event of finishEvents) {
         if (event.type === "done") {
           completedNormally = true;
+          logAdsResumed();
           finalizeThread();
           yield event;
         } else if (event.type === "error") {
@@ -1052,6 +1322,8 @@ export class ChatUseCase {
         } else {
           yield event;
         }
+      }
+      break;
       }
     } catch (error) {
       if (error instanceof CapyError) {
@@ -1303,19 +1575,46 @@ function sleepWithSignal(ms, signal) {
     signal?.addEventListener?.("abort", onAbort, { once: true });
   });
 }
-function enhanceAdsError(error, jamId, onAdsRequired) {
+async function* waitWithKeepalive(totalMs, keepaliveMs, signal) {
+  let remaining = Math.max(0, totalMs);
+  const step = Math.max(10, keepaliveMs);
+  while (remaining > 0) {
+    if (signal?.aborted)
+      return false;
+    yield { type: "keepalive" };
+    const slice = Math.min(remaining, step);
+    const ok = await sleepWithSignal(slice, signal);
+    if (!ok)
+      return false;
+    remaining -= slice;
+  }
+  return !signal?.aborted;
+}
+function openAdsPage(onAdsRequired, jamId, url, error) {
+  if (!url)
+    return false;
+  try {
+    return onAdsRequired?.({ jamId, url, error }) === true;
+  } catch {
+    return false;
+  }
+}
+function enhanceAdsError(error, jamId, onAdsRequired, options = {}) {
   if (!isAdsGateError(error))
     return error;
-  const url = jamId ? threadUrl(jamId) : "";
-  let opened = false;
-  if (url) {
-    try {
-      opened = onAdsRequired?.({ jamId, url, error }) === true;
-    } catch {}
-  }
-  const base = opened
-    ? "Capy 免费广告模型需要先在网页或桌面端加载广告（已自动打开浏览器，加载完成后重试即可），或切换其他模型"
-    : "Capy 免费广告模型需要先在网页或桌面端打开该线程加载广告后再重试，或切换其他模型（可在 Magpie 插件选项开启「广告校验触发时打开线程页」）";
+  const resolveUrl = typeof options.resolveUrl === "function" ? options.resolveUrl : threadUrl;
+  const url = jamId ? resolveUrl(jamId) : "";
+  const opened = options.alreadyOpened === true
+    ? options.opened === true
+    : openAdsPage(onAdsRequired, jamId, url, error);
+  const waitedSec = options.waitedMs > 0 ? Math.max(1, Math.round(options.waitedMs / 1000)) : 0;
+  const base = waitedSec > 0
+    ? opened
+      ? `Capy 免费广告模型已自动打开浏览器并等待 ${waitedSec}s，但广告尚未加载完成；加载完广告后请重试，或切换其他模型`
+      : `Capy 免费广告模型已等待 ${waitedSec}s，但广告尚未加载完成；请在网页或桌面端打开该线程加载广告后重试，或切换其他模型`
+    : opened
+      ? "Capy 免费广告模型需要先在网页或桌面端加载广告（已自动打开浏览器，加载完成后重试即可），或切换其他模型"
+      : "Capy 免费广告模型需要先在网页或桌面端打开该线程加载广告后再重试，或切换其他模型（可在 Magpie 插件选项开启「广告校验触发时打开线程页」或「广告拦截时等待并自动续跑」）";
   const nextMessage = url ? `${base}\n线程链接: ${url}` : base;
   return new CapyError("upstream_error", nextMessage, {
     status: 403,

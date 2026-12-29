@@ -322,6 +322,12 @@ export function encodeChatStream(events, meta, usage, onCancel, onFinish) {
             return;
           }
           const event = step.value;
+          if (event.type === "keepalive") {
+            if (!push(": keepalive\n\n")) {
+              await lifecycle.abort(controller);
+            }
+            return;
+          }
           if (event.type === "reasoning") {
             if (!sendRole() || !push(encodeReasoningDelta(meta, event.text))) {
               await lifecycle.abort(controller);

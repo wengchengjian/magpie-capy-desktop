@@ -358,7 +358,20 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const workspaceResolver = new WorkspaceResolver({ app, clock })
   const openOnAdsEnv = String(process.env.MAGPIE_CAPY_OPEN_ON_ADS ?? "").trim().toLowerCase()
   const openOnAdsEnvEnabled = openOnAdsEnv === "1" || openOnAdsEnv === "true" || openOnAdsEnv === "on"
+  const waitOnAdsEnv = String(process.env.MAGPIE_CAPY_WAIT_ON_ADS ?? "").trim().toLowerCase()
+  const waitOnAdsEnvEnabled = waitOnAdsEnv === "1" || waitOnAdsEnv === "true" || waitOnAdsEnv === "on"
+  const adsWaitTimeoutMs = Number(_options?.adsWaitTimeoutMs ?? process.env.MAGPIE_CAPY_ADS_WAIT_MS)
+  const adsRetryIntervalMs = Number(_options?.adsRetryIntervalMs ?? process.env.MAGPIE_CAPY_ADS_RETRY_MS)
+  const adsKeepaliveMs = Number(_options?.adsKeepaliveMs ?? process.env.MAGPIE_CAPY_ADS_KEEPALIVE_MS)
+  const isWaitOnAdsEnabled = () => {
+    const live = _ctx?.magpie?.option?.(providerId, "wait-on-ads")
+    if (typeof live === "boolean")
+      return live
+    return _options?.waitOnAds === true || waitOnAdsEnvEnabled
+  }
   const isOpenOnAdsEnabled = () => {
+    if (isWaitOnAdsEnabled())
+      return true
     const live = _ctx?.magpie?.option?.(providerId, "open-on-ads")
     if (typeof live === "boolean")
       return live
@@ -378,6 +391,11 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     clock,
     logger,
     onAdsRequired: openThreadInBrowser,
+    isWaitOnAdsEnabled,
+    ...Number.isFinite(adsWaitTimeoutMs) && adsWaitTimeoutMs > 0 ? { adsWaitTimeoutMs } : {},
+    ...Number.isFinite(adsRetryIntervalMs) && adsRetryIntervalMs > 0 ? { adsRetryIntervalMs } : {},
+    ...Number.isFinite(adsKeepaliveMs) && adsKeepaliveMs > 0 ? { adsKeepaliveMs } : {},
+    ...typeof _options?.threadUrl === "function" ? { threadUrl: _options.threadUrl } : {},
     tools,
     toolsEnabled,
     nativeToolGuard,
@@ -467,6 +485,13 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
           key: "open-on-ads",
           label: "广告校验触发时打开线程页",
           description: "免费广告模型触发广告加载提示时，用系统默认浏览器打开当前 Capy 线程页（也可设 MAGPIE_CAPY_OPEN_ON_ADS=1）。",
+          default: false,
+          placement: "top",
+        },
+        {
+          key: "wait-on-ads",
+          label: "广告拦截时等待并自动续跑",
+          description: "触发免费广告校验时自动打开线程页并保活当前请求，广告加载完成后自动续跑任务（默认最多等 90 秒；也可设 MAGPIE_CAPY_WAIT_ON_ADS=1）。",
           default: false,
           placement: "top",
         },
