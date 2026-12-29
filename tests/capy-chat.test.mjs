@@ -283,6 +283,44 @@ test("sniffToolPrefix：文本流直接透传，工具 JSON 流识别为 tool", 
   assert.deepEqual(directTool.calls, [{ name: "execute", arguments: '{"code":"return 1"}' }])
 })
 
+test("Codex 的 shell 信封转换为声明的命令工具，未知调用整批报错且不泄漏正文", async () => {
+  const shell = { name: "shell", arguments: { command: "Get-ChildItem -Force" } }
+  const events = (calls) => {
+    const text = JSON.stringify({ tool_calls: calls })
+    return eventsOf([{ type: "delta", text: text.slice(0, 23) }, { type: "delta", text: text.slice(23) }, { type: "done" }])
+  }
+  const tools = ["exec_command", "view_image"]
+  const expected = [{ name: "exec_command", arguments: '{"cmd":"Get-ChildItem -Force"}' }]
+  const stream = await Array.fromAsync(sniffToolStream(events([shell]), tools))
+  assert.deepEqual(stream.map((e) => e.type), ["tool"])
+  assert.deepEqual(stream[0].calls, expected)
+  assert.deepEqual((await sniffToolPrefix(events([shell]), tools)).calls, expected)
+  for (const calls of [[shell, { name: "unknown", arguments: {} }], [{ name: "shell", arguments: {} }]]) {
+    const streamed = await Array.fromAsync(sniffToolStream(events(calls), tools))
+    const plain = await sniffToolPrefix(events(calls), tools)
+    for (const items of [streamed, await Array.fromAsync(plain.events)]) {
+      assert.deepEqual(items.map((e) => e.type), ["error"])
+      assert.equal(items[0].error.kind, "upstream_error")
+      assert.doesNotMatch(items[0].error.message, /Get-ChildItem|tool_calls/u)
+    }
+  }
+  assert.equal(parseToolCalls(JSON.stringify({ tool_calls: [shell] }), ["read"]), null)
+  const envelope = JSON.stringify({ tool_calls: [shell] })
+  for (const prefix of ["I will check.\n", "```json\n"]) {
+    const source = () => sanitizeMessageUserStream(eventsOf([
+      { type: "delta", text: prefix + envelope.slice(0, 8) },
+      { type: "delta", text: envelope.slice(8) },
+      { type: "done" },
+    ]), { clientTools: true })
+    const plain = await sniffToolPrefix(source(), tools)
+    for (const stream of [sniffToolStream(source(), tools), plain.events]) {
+      const items = await Array.fromAsync(stream)
+      assert.ok(items.some((e) => e.type === "error"))
+      assert.doesNotMatch(JSON.stringify(items), /tool_calls|Get-ChildItem/u)
+    }
+  }
+})
+
 test("sniffToolStream：reasoning 立即产出，不等正文", async () => {
   let release
   const gate = new Promise((resolve) => { release = resolve })
@@ -1509,6 +1547,20 @@ test("ChatUseCase：原生 read 工具调用转成客户端 execute 代码", asy
   assert.deepEqual(events, [
     { type: "tool", calls: [{ name: "execute", arguments: JSON.stringify({ code: "return await tools.read({\"path\":\"a.txt\",\"offset\":1,\"limit\":10});" }) }] },
   ])
+
+  const request = {
+    model: "m",
+    messages: [{ role: "user", content: "read a.txt" }],
+    tools: ["exec_command", "view_image"].map((name) => ({ type: "function", function: { name } })),
+  }
+  const [result] = await Array.fromAsync(chat.stream(session, request))
+  assert.equal(result.type, "tool")
+  assert.equal(result.calls[0].name, "exec_command")
+  assert.match(JSON.parse(result.calls[0].arguments).cmd, /a\.txt/u)
+  for (const toolChoice of ["none", { type: "function", function: { name: "view_image" } }]) {
+    const items = await Array.fromAsync(chat.stream(session, { ...request, toolChoice }))
+    assert.ok(!items.some((event) => event.type === "tool"))
+  }
 })
 
 test("ChatUseCase：原生工具调用后不回落思考正文，直接报错", async () => {

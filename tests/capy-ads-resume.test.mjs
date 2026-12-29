@@ -1,8 +1,8 @@
-// tests/capy-ads-resume.test.mjs —— 广告拦截真实弹窗 + SSE 保活等待 + 长程任务自动续跑测试
+// tests/capy-ads-resume.test.mjs —— 后台打开线程页 + SSE 保活等待 + 长程任务自动续跑测试
 
 import assert from "node:assert/strict"
-import { EventEmitter } from "node:events"
 import test from "node:test"
+import { fakeChromium } from "./fake-chromium.mjs"
 import { CapyAuthPlugin } from "../index.mjs"
 import { ChatUseCase } from "../src/capy/application/chat.mjs"
 import { ConversationRegistry } from "../src/capy/application/conversation.mjs"
@@ -26,17 +26,6 @@ function makeFakeJwt(sub = "user_ads_resume") {
   const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url")
   const payload = Buffer.from(JSON.stringify({ azp: "capy://app", sub, sid: "sess_ads_resume" })).toString("base64url")
   return `${header}.${payload}.sig`
-}
-
-function fakeSpawnRecorder() {
-  const calls = []
-  const spawnImpl = (cmd, args, opts) => {
-    calls.push({ cmd, args, opts })
-    const child = new EventEmitter()
-    child.unref = () => {}
-    return child
-  }
-  return { calls, spawnImpl }
 }
 
 test("长程任务遇到 ads_required：打开真实线程页 + SSE 保活 + 广告加载完成后自动续跑（Chat Completions & Responses）", async () => {
@@ -102,7 +91,7 @@ test("长程任务遇到 ads_required：打开真实线程页 + SSE 保活 + 广
     logger: { event: (name, data) => logs.push({ name, data }), warn: () => {} },
     onAdsRequired: ({ jamId, url }) => {
       openedUrls.push({ jamId, url })
-      // 模拟用户在弹出的浏览器里 45ms 后完成广告播放
+      // 模拟线程页在 45ms 后完成加载
       setTimeout(() => { adLoaded = true }, 45)
       return true
     },
@@ -304,11 +293,12 @@ test("广告等待超时与客户端中止：超时返回 403 且不重复弹窗
   assert.equal(openCalls, 1, "超时回落时不应重复弹窗")
   assert.ok(errEvent)
   assert.equal(errEvent.error.status, 403)
-  assert.match(errEvent.error.message, /已自动打开浏览器并等待/u)
+  assert.match(errEvent.error.message, /后台.*等待/u)
   assert.match(errEvent.error.message, /\n线程链接: https:\/\/capy\.ai\/thread\/jam_01ADSTIMEOUT00000000000001$/u)
   assert.doesNotMatch(errEvent.error.message, /\b(?:pay|payment|credit|quota)\b/iu)
 
   // 客户端中止应立即退出
+  let pageSignal
   const abortChat = new ChatUseCase({
     app: {
       async sessionJwt() { return "jwt" },
@@ -320,7 +310,7 @@ test("广告等待超时与客户端中止：超时返回 403 且不重复弹窗
     device: { async ensure() { return { id: "dev_1" } } },
     ids: { ulid: () => "01ADSABORT0000000000000001", uuid: () => "u1" },
     clock: { now: () => Date.now() },
-    onAdsRequired: () => true,
+    onAdsRequired: ({ signal }) => { pageSignal = signal; return true },
     isWaitOnAdsEnabled: () => true,
     adsWaitTimeoutMs: 5000,
     adsRetryIntervalMs: 2000,
@@ -335,21 +325,25 @@ test("广告等待超时与客户端中止：超时返回 403 且不重复弹窗
   })
   const ac = new AbortController()
   const t0 = Date.now()
-  setTimeout(() => ac.abort(), 25)
   await assert.rejects(async () => {
     for await (const _ev of abortChat.stream(SESSION, {
       model: "deepseek/deepseek-v4.1-flash-ads",
       messages: [{ role: "user", content: "abort test" }],
-    }, { modelId: "deepseek/deepseek-v4.1-flash-ads", signal: ac.signal })) {}
+    }, { modelId: "deepseek/deepseek-v4.1-flash-ads", signal: ac.signal })) {
+      ac.abort()
+      assert.equal(pageSignal.aborted, true, "客户端取消立即释放页面，即使生成器暂停在保活帧")
+    }
   }, (err) => err instanceof DOMException && err.name === "AbortError")
   assert.ok(Date.now() - t0 < 200, "abort 后应立刻退出等待")
 })
 
-test("CapyAuthPlugin 选项 wait-on-ads 实时生效：仅开 wait-on-ads 也会自动打开网页并保活续跑（Public SSE 端到端）", async () => {
+test("CapyAuthPlugin 选项 wait-on-ads 实时生效：仅开 wait-on-ads 也会在后台加载网页并保活续跑（Public SSE 端到端）", async (t) => {
   const originalFetch = globalThis.fetch
   const jwt = makeFakeJwt()
-  const { calls: spawnCalls, spawnImpl } = fakeSpawnRecorder()
   let adLoaded = false
+  const { spawnImpl, launches, pages, commands } = fakeChromium(t, () => {
+    setTimeout(() => { adLoaded = true }, 40)
+  })
   let streamCalls = 0
   let sendMessageCalls = 0
   let waitOption = true
@@ -405,11 +399,9 @@ test("CapyAuthPlugin 选项 wait-on-ads 实时生效：仅开 wait-on-ads 也会
       adsWaitTimeoutMs: 1500,
       adsRetryIntervalMs: 25,
       adsKeepaliveMs: 15,
-      spawnImpl: (cmd, args, opts) => {
-        setTimeout(() => { adLoaded = true }, 40)
-        return spawnImpl(cmd, args, opts)
-      },
+      spawnImpl,
     })
+    t.after(() => plugin.dispose())
     assert.ok(plugin.auth.options.some((o) => o.key === "wait-on-ads" && o.placement === "top"))
 
     const auth = {
@@ -439,13 +431,17 @@ test("CapyAuthPlugin 选项 wait-on-ads 实时生效：仅开 wait-on-ads 也会
     })
     assert.equal(response.status, 200)
     const body = await response.text()
-    assert.equal(spawnCalls.length, 1, "只开 wait-on-ads 也应自动拉起默认浏览器打开线程页")
-    assert.ok(spawnCalls[0].args.includes("https://capy.ai/thread/jam_plugin_ads_e2e"))
+    assert.equal(launches.length, 1)
+    assert.ok(launches[0].args.includes("--headless=new"))
+    assert.deepEqual(pages.map((page) => page.url), ["https://capy.ai/thread/jam_plugin_ads_e2e"])
+    assert.equal(commands.find((c) => c.method === "Storage.setCookies").params.cookies[0].value, jwt)
+    assert.ok(commands.some((c) => c.method === "Target.disposeBrowserContext"), "续跑后释放线程页")
     assert.ok(body.includes(": keepalive\n\n"))
     assert.match(body, /E2E resumed successfully/)
     assert.ok(streamCalls >= 2)
     assert.ok(sendMessageCalls >= 1)
     plugin.dispose()
+    assert.ok(commands.some((c) => c.method === "Browser.close"), "插件退出时关闭复用的浏览器")
   } finally {
     globalThis.fetch = originalFetch
   }

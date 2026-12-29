@@ -44,7 +44,7 @@ import { ConversationRegistry } from "./src/capy/application/conversation.mjs"
 import { WorkspaceResolver } from "./src/capy/application/workspace-target.mjs"
 import { MinimalVariantGate } from "./src/capy/application/minimal-gate.mjs"
 import { NativeToolGuard } from "./src/capy/application/native-tool-guard.mjs"
-import { ToolBridgeHub } from "./src/capy/application/tool-bridge.mjs"
+import { allowedClientTools, parseClientTools, ToolBridgeHub } from "./src/capy/application/tool-bridge.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
 import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
@@ -483,15 +483,15 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
         },
         {
           key: "open-on-ads",
-          label: "广告校验触发时打开线程页",
-          description: "免费广告模型触发广告加载提示时，用系统默认浏览器打开当前 Capy 线程页（也可设 MAGPIE_CAPY_OPEN_ON_ADS=1）。",
+          label: "广告校验触发时后台打开线程页",
+          description: "免费广告模型需要加载广告时，复用静音的无头 Chromium 在后台打开当前 Capy 线程页（也可设 MAGPIE_CAPY_OPEN_ON_ADS=1）。",
           default: false,
           placement: "top",
         },
         {
           key: "wait-on-ads",
           label: "广告拦截时等待并自动续跑",
-          description: "触发免费广告校验时自动打开线程页并保活当前请求，广告加载完成后自动续跑任务（默认最多等 90 秒；也可设 MAGPIE_CAPY_WAIT_ON_ADS=1）。",
+          description: "触发免费广告校验时在后台静默加载线程页并保活当前请求，加载完成后自动续跑任务（默认最多等 90 秒，也可设 MAGPIE_CAPY_WAIT_ON_ADS=1）。",
           default: false,
           placement: "top",
         },
@@ -762,18 +762,17 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   onVariantFallback: () => { minimalGate.markUnsupported(key) },
                   ...(configuredVariant === "minimal" && !minimalGate.isUnsupported(key) ? { promptVariant: "minimal" } : {}),
                 }
+                const wantsTools = toolsEnabled && (requestBody.tools?.length ?? 0) > 0
                 const events = sanitizeMessageUserStream(chat.stream(session, {
                   ...requestBody,
                   messages: prepared.messages,
-                }, run))
+                }, run), { clientTools: wantsTools })
                 const meta = {
                   id: isResponses ? responseId : `chatcmpl-${ids.ulid()}`,
                   model: modelId,
                   created: Math.floor(clock.now() / 1000),
                 }
                 const onCancel = () => cancelActive()
-                const allowedNames = (requestBody.tools ?? []).map((tool) => tool.function.name)
-                const wantsTools = toolsEnabled && (requestBody.tools?.length ?? 0) > 0
                 const encodeText = async (streamEvents) => {
                   const streamHooks = { onCancel, onFinish: cleanupAbort }
                   if (isResponses) {
@@ -812,11 +811,12 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   }, output.reasoning)
                 }
                 if (wantsTools) {
+                  const allowed = allowedClientTools(parseClientTools(requestBody.tools), requestBody.toolChoice)
                   if (requestBody.stream) {
-                    const streamEvents = sniffToolStream(events, allowedNames, undefined, () => { run.toolCallDetected = true })
+                    const streamEvents = sniffToolStream(events, allowed, undefined, () => { run.toolCallDetected = true })
                     return await encodeText(streamEvents)
                   }
-                  const sniffed = await sniffToolPrefix(events, allowedNames, undefined, () => { run.toolCallDetected = true })
+                  const sniffed = await sniffToolPrefix(events, allowed, undefined, () => { run.toolCallDetected = true })
                   if (sniffed.kind === "tool") {
                     const calls = sniffed.calls.map((call) => ({
                       id: typeof call.id === "string" && call.id ? call.id : `call_${ids.ulid()}`,
@@ -911,6 +911,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
 
     dispose() {
       prewarmAbort.abort()
+      openThreadInBrowser.dispose()
       device.close()
     },
   }

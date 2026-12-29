@@ -22,7 +22,7 @@ function exists(file) {
     return false;
   }
 }
-function findBrowser() {
+export function findBrowser() {
   const explicit = String(process.env.MAGPIE_CAPY_BROWSER ?? "").trim().replace(/^"|"$/gu, "");
   if (explicit && exists(explicit))
     return explicit;
@@ -52,40 +52,37 @@ function findBrowser() {
   return candidates.find(exists) ?? "";
 }
 
-class CdpConnection {
-  ws;
+export class CdpConnection {
   nextId = 1;
   pending = new Map;
-  constructor(ws) {
-    this.ws = ws;
-    ws.addEventListener("message", (event) => this.onMessage(event));
-    ws.addEventListener("close", () => {
-      for (const item of this.pending.values())
-        item.reject(new Error("CDP 连接已关闭"));
-      this.pending.clear();
-    });
+  constructor(write, close) {
+    this.write = write;
+    this.close = close;
+  }
+  onClose(error = new Error("CDP 连接已关闭")) {
+    this.error = error;
+    for (const item of this.pending.values())
+      item.reject(error);
+    this.pending.clear();
   }
   send(method, params = {}) {
+    if (this.error)
+      return Promise.reject(this.error);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       try {
-        this.ws.send(JSON.stringify({ id, method, params }));
+        this.write(JSON.stringify({ id, method, params }));
       } catch (error) {
         this.pending.delete(id);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
   }
-  close() {
-    try {
-      this.ws.close();
-    } catch {}
-  }
-  onMessage(event) {
+  onMessage(data) {
     let message;
     try {
-      message = JSON.parse(String(event.data));
+      message = JSON.parse(data);
     } catch {
       return;
     }
@@ -151,7 +148,10 @@ async function connectPage(port, signal, timeoutMs) {
       if (page && typeof page.webSocketDebuggerUrl === "string") {
         const ws = new WebSocket(page.webSocketDebuggerUrl);
         await waitOpen(ws, signal);
-        return new CdpConnection(ws);
+        const cdp = new CdpConnection((data) => ws.send(data), () => ws.close());
+        ws.addEventListener("message", (event) => cdp.onMessage(event.data));
+        ws.addEventListener("close", () => cdp.onClose());
+        return cdp;
       }
     }
     await sleep(200, signal);

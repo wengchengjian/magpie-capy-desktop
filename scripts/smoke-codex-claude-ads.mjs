@@ -13,8 +13,10 @@
 // - 不纳入默认 `npm test`（因为依赖本机 magpie、codex、claude 与已登录的 Capy 账号）。
 
 import { spawn } from "node:child_process"
-import { readFileSync } from "node:fs"
-import { dirname, resolve } from "node:path"
+import { randomUUID } from "node:crypto"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -138,7 +140,26 @@ async function checkGatewayModels(gateway, wantedModels) {
     const entry = byId.get(id)
     if (entry?.free !== true)
       throw new Error(`模型 ${id} 的 free 字段不为 true（实际: ${JSON.stringify(entry?.free)}）`)
+    if (DEFAULT_MODELS.includes(id) && entry.context_window !== 1_048_576)
+      throw new Error(`模型 ${id} 的 context_window 为 ${entry.context_window}，请核对 Capy /app/models 的 limits.context`)
   }
+}
+
+function codexPassed({ stdout, stderr }, expected, requireRead) {
+  if (/fallback metadata/iu.test(stdout + "\n" + stderr)) return false
+  let events
+  try {
+    events = stdout.trim().split(/\r?\n/u).map(JSON.parse)
+  } catch {
+    return false
+  }
+  const items = events.filter((event) => event.type === "item.completed").map((event) => event.item)
+  if (events.at(-1)?.type !== "turn.completed") return false
+  const answer = items.findLast((item) => item?.type === "agent_message" && item.phase !== "commentary")
+  if (answer?.text?.trim() !== expected) return false
+  // 被策略拒绝时也可能收到 tool_call 和 turn.completed，必须核对命令本身的回执。
+  return !requireRead || items.some((item) => item?.type === "command_execution" &&
+    item.status === "completed" && item.exit_code === 0 && item.aggregated_output?.trim() === expected)
 }
 
 function summarizeFailure(result) {
@@ -166,18 +187,22 @@ async function main() {
   const cases = []
   for (const model of opts.models) {
     if (opts.only === "both" || opts.only === "codex") {
+      const args = ["exec", "--json", "--sandbox", "read-only", "--no-subagents", "--no-read-memories",
+        "--skip-git-repo-check", "--web-search", "disabled", "-m", model, "--effort", "low",
+        "-c", "model_provider=magpie", "-c", `model_providers.magpie.base_url=${opts.gateway.replace(/\/+$/u, "")}/v1`]
       cases.push({
         name: `codex 基础对话 [${model}]`,
         command: "codex",
-        args: ["exec", "--sandbox", "read-only", "-m", model, "--effort", "low", "Reply with exactly CODEX_ADS_OK and nothing else."],
+        args: [...args, "Reply with exactly CODEX_ADS_OK and nothing else."],
         expect: "CODEX_ADS_OK",
       })
       if (!opts.skipTools) {
         cases.push({
-          name: `codex 工具读取 package.json [${model}]`,
+          name: `codex 工具读取随机值 [${model}]`,
           command: "codex",
-          args: ["exec", "--sandbox", "read-only", "-m", model, "--effort", "low", `Use a tool to read package.json and reply with ONLY the version value (for example ${expectedVersion}).`],
-          expect: expectedVersion,
+          args: [...args, "Use your shell tool to read proof.txt in the current directory. Reply with only its single line of text."],
+          expect: randomUUID(),
+          requireRead: true,
         })
       }
     }
@@ -192,7 +217,7 @@ async function main() {
         cases.push({
           name: `claude 工具读取 package.json [${model}]`,
           command: "claude",
-          args: ["-p", "--model", model, "--permission-mode", "plan", "--max-turns", "4", `Use the Read tool to read package.json and reply with ONLY the version value (for example ${expectedVersion}).`],
+          args: ["-p", "--model", model, "--permission-mode", "plan", "--max-turns", "4", "Use the Read tool to read package.json and reply with ONLY the version value."],
           expect: expectedVersion,
         })
       }
@@ -203,9 +228,18 @@ async function main() {
   let failed = 0
   let totalMs = 0
   for (const item of cases) {
-    const result = await runCli(item.command, item.args, { cwd: ROOT, timeoutMs: opts.timeoutMs })
+    const cwd = item.requireRead ? mkdtempSync(join(tmpdir(), "capy-codex-")) : ROOT
+    let result
+    try {
+      if (item.requireRead) writeFileSync(join(cwd, "proof.txt"), item.expect + "\n")
+      result = await runCli(item.command, item.args, { cwd, timeoutMs: opts.timeoutMs })
+    } finally {
+      if (item.requireRead) rmSync(cwd, { recursive: true, force: true })
+    }
     totalMs += result.durationMs
-    const ok = result.code === 0 && !result.timedOut && result.stdout.includes(item.expect)
+    const ok = result.code === 0 && !result.timedOut && (item.command === "codex"
+      ? codexPassed(result, item.expect, item.requireRead)
+      : result.stdout.trim() === item.expect)
     if (ok) {
       passed += 1
       console.log(`  ✓ ${item.name} (${result.durationMs}ms)`)

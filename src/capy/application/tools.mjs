@@ -1,30 +1,13 @@
-const FENCE = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu;
-function functionOf(tool) {
-  const name = String(tool.function.name ?? "").trim();
-  if (!name)
-    return null;
-  return {
-    name,
-    description: String(tool.function.description ?? "").trim(),
-    parameters: tool.function.parameters ?? { type: "object", properties: {} }
-  };
-}
-function forcedName(toolChoice) {
-  if (!toolChoice || typeof toolChoice !== "object")
-    return "";
-  const value = toolChoice;
-  return typeof value.function?.name === "string" ? value.function.name : typeof value.name === "string" ? value.name : "";
-}
+import { allowedClientTools, forcedToolName, parseClientTools, resolveClientCall } from "./tool-bridge.mjs";
 
+const FENCE = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu;
 export class PromptToolBridge {
   instruction(tools, toolChoice) {
-    if (toolChoice === "none")
-      return "";
-    const defs = tools.map(functionOf).filter((item) => Boolean(item));
+    const defs = allowedClientTools(parseClientTools(tools), toolChoice);
     if (defs.length === 0)
       return "";
-    const forced = forcedName(toolChoice);
-    const required = forced || toolChoice === "required";
+    const forced = forcedToolName(toolChoice);
+    const required = toolChoice === "required" || (toolChoice?.allowed_tools ?? toolChoice)?.mode === "required";
     const lines = [
       "# Tools",
       "IMPORTANT: Capy's native tools (execute, read, write, edit, bash, wait, search, describe, etc.) are DISABLED for this request. Calling them returns an error and does not reach the user. You must use the JSON envelope below to call the client's tools.",
@@ -51,38 +34,21 @@ export class PromptToolBridge {
     return parseToolCalls(text, allowedNames);
   }
 }
-function normalizeArguments(value) {
-  if (typeof value === "string") {
-    const text = value.trim();
-    if (!text)
-      return "{}";
-    try {
-      return JSON.stringify(JSON.parse(text) ?? {});
-    } catch {
-      return text;
-    }
-  }
-  if (value === undefined || value === null)
-    return "{}";
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return "{}";
-  }
-}
 function callsFromArray(raw, allowed) {
   const calls = [];
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item))
-      continue;
+      return null;
     const record = item;
     const fn = record.function && typeof record.function === "object" && !Array.isArray(record.function) ? record.function : record;
     const name = typeof fn.name === "string" ? fn.name.trim() : "";
     if (!name)
-      continue;
-    if (!allowed.has(name))
       return null;
-    calls.push({ name, arguments: normalizeArguments(fn.arguments) });
+    const args = typeof fn.arguments === "string" ? tryJson(fn.arguments.trim() || "{}") : fn.arguments ?? {};
+    const call = resolveClientCall(name, args, allowed);
+    if (!call)
+      return null;
+    calls.push(call);
   }
   return calls.length > 0 ? calls : null;
 }
@@ -94,9 +60,9 @@ function envelopeCalls(value, allowed) {
     return null;
   return callsFromArray(record.tool_calls, allowed);
 }
-export function parseToolCalls(text, allowedNames) {
-  const allowed = new Set(allowedNames.map((name) => String(name).trim()).filter(Boolean));
-  if (allowed.size === 0)
+export function parseToolCalls(text, tools) {
+  const allowed = tools.map((tool) => typeof tool === "string" ? { name: tool.trim() } : tool);
+  if (allowed.length === 0)
     return null;
   const trimmed = String(text ?? "").trim();
   if (!trimmed)

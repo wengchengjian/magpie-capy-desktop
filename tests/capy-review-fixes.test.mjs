@@ -1,8 +1,9 @@
 // tests/capy-review-fixes.test.mjs —— 代码审查发现的功能与性能 Bug 回归测试
 
 import assert from "node:assert/strict"
-import { EventEmitter } from "node:events"
+import { setImmediate } from "node:timers/promises"
 import test from "node:test"
+import { fakeChromium } from "./fake-chromium.mjs"
 import { CapyAuthPlugin } from "../index.mjs"
 import { CapyAppClient } from "../src/capy/adapters/capy/app-client.mjs"
 import { FALLBACK_DESKTOP_VERSION } from "../src/capy/adapters/capy/client-version.mjs"
@@ -50,48 +51,137 @@ async function* eventsOf(list) {
   for (const event of list) yield event
 }
 
-test("createThreadOpener 与 open-on-ads：实时读取 magpie.option 开关、处理 spawn 异步错误与 60s 冷却", async () => {
+test("createThreadOpener：静默启动一次，并发线程隔离、同线程冷却、退出后可重启", async (t) => {
   let enabled = false
   let now = 1000
-  const spawned = []
-  const warnings = []
+  const { spawnImpl, launches, commands, pages } = fakeChromium(t)
   const opener = createThreadOpener({
     isEnabled: () => enabled,
     clock: { now: () => now },
-    logger: { warn: (msg, meta) => warnings.push({ msg, meta }), event: () => {} },
-    platform: "linux",
-    spawnImpl: (cmd, args) => {
-      spawned.push({ cmd, args })
-      const child = new EventEmitter()
-      child.unref = () => {}
-      queueMicrotask(() => child.emit("error", new Error("spawn xdg-open ENOENT")))
+    spawnImpl,
+  })
+  t.after(() => opener.dispose())
+  const open = (jamId, account = "a", signal) => opener({ jamId, url: `https://capy.ai/thread/${jamId}`, account, signal }, `client-${account}`)
+  assert.equal(open("jam_1"), false)
+  assert.equal(launches.length, 0)
+  enabled = true
+  assert.equal(open("jam_1&calc"), false)
+  const controller = new AbortController()
+  assert.equal(open("jam_1"), true)
+  assert.equal(open("jam_1"), false)
+  assert.equal(open("jam_2", "a", controller.signal), true)
+  assert.equal(open("jam_1", "b"), true)
+  await setImmediate()
+  assert.equal(launches.length, 1)
+  assert.equal(opener({ jamId: "jam_9", url: "https://example.com/thread/jam_9" }), false)
+  const { cmd, args, options, child } = launches[0]
+  assert.equal(cmd, process.execPath)
+  assert.equal(options.windowsHide, true)
+  assert.ok(args.includes("--headless=new") && args.includes("--mute-audio"))
+  assert.ok(args.includes("--remote-debugging-pipe"))
+  assert.ok(args.some((arg) => arg.startsWith("--user-data-dir=")))
+  assert.doesNotMatch(args.join(" "), /client-[ab]|https:/u)
+  assert.deepEqual(pages.map((p) => p.url), ["https://capy.ai/thread/jam_1", "https://capy.ai/thread/jam_2", "https://capy.ai/thread/jam_1"])
+  assert.equal(new Set(pages.map((p) => p.browserContextId)).size, 3)
+  const cookies = commands.filter((c) => c.method === "Storage.setCookies").map((c) => c.params)
+  assert.deepEqual(cookies.map((c) => c.browserContextId), pages.map((p) => p.browserContextId))
+  assert.deepEqual(cookies.map((c) => c.cookies[0].value), ["client-a", "client-a", "client-b"])
+  assert.ok(cookies.every((c) => c.cookies[0].url === "https://clerk.capy.ai" && c.cookies[0].httpOnly && c.cookies[0].secure))
+  controller.abort()
+  assert.ok(commands.some((c) => c.method === "Target.disposeBrowserContext" && c.params.browserContextId === pages[1].browserContextId))
+  now += 61_000
+  assert.equal(open("jam_1"), true)
+  await setImmediate()
+  assert.equal(launches.length, 1)
+  assert.equal(pages.length, 4)
+  child.kill()
+  assert.equal(open("jam_1"), true)
+  await setImmediate()
+  assert.equal(launches.length, 2)
+  opener.dispose()
+  await setImmediate()
+  assert.ok(commands.some((c) => c.method === "Browser.close"))
+  assert.equal(open("jam_3"), false)
+})
+
+test("createThreadOpener：启动管道缺失和建页期间取消均可立即重试，回环测试页不带账号凭据", async (t) => {
+  const { spawnImpl, launches, pages, commands } = fakeChromium(t)
+  const warnings = []
+  const opener = createThreadOpener({
+    isEnabled: () => true,
+    logger: { warn: (message, meta) => warnings.push(meta.message) },
+    spawnImpl: (...args) => {
+      const child = spawnImpl(...args)
+      if (launches.length === 1) child.stdio[3] = null
       return child
     },
   })
-
-  assert.equal(opener({ jamId: "jam_1", url: "https://capy.ai/thread/jam_1" }), false)
-  assert.equal(spawned.length, 0)
-
-  enabled = true
-  assert.equal(opener({ jamId: "jam_1", url: "https://capy.ai/thread/jam_1" }), true)
-  assert.equal(spawned.length, 1)
-  assert.equal(spawned[0].cmd, "xdg-open")
-  // Same jamId within cooldown is suppressed
-  assert.equal(opener({ jamId: "jam_1", url: "https://capy.ai/thread/jam_1" }), false)
-  now += 61_000
-  assert.equal(opener({ jamId: "jam_1", url: "https://capy.ai/thread/jam_1" }), true)
-  assert.equal(spawned.length, 2)
-  // Unsafe jamId rejected
-  assert.equal(opener({ jamId: "jam_1&calc", url: "https://capy.ai/thread/jam_1" }), false)
-
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.equal(warnings.length, 2)
-  assert.match(warnings[0].meta.message, /ENOENT/u)
+  t.after(() => opener.dispose())
+  const info = { jamId: "jam_local", url: "http://127.0.0.1:12345/thread/jam_local" }
+  assert.equal(opener(info), false)
+  assert.match(warnings[0], /管道/u)
+  const controller = new AbortController()
+  assert.equal(opener({ ...info, signal: controller.signal }), true)
+  controller.abort()
+  assert.equal(opener(info, "client-sensitive"), true)
+  await setImmediate()
+  assert.equal(launches.length, 2)
+  assert.equal(pages.length, 1)
+  assert.ok(!commands.some((c) => c.method === "Storage.setCookies"))
+  assert.equal(commands.filter((c) => c.method === "Target.disposeBrowserContext").length, 1)
 })
 
-test("CapyAuthPlugin：open-on-ads 通过 ctx.magpie.option 实时生效（无需重建插件）", async () => {
+test("createThreadOpener：启动失败清除冷却，重试仍静默，日志只含错误信息", async (t) => {
+  const { spawnImpl, launches, pages } = fakeChromium(t)
+  const warnings = []
+  const opener = createThreadOpener({
+    isEnabled: () => true,
+    logger: { warn: (message, meta) => warnings.push({ message, meta }) },
+    spawnImpl: (...args) => {
+      const child = spawnImpl(...args)
+      if (launches.length === 1) queueMicrotask(() => child.emit("error", new Error("spawn ENOENT")))
+      return child
+    },
+  })
+  t.after(() => opener.dispose())
+  const info = { jamId: "jam_fail", url: "https://capy.ai/thread/jam_fail" }
+  opener(info, "client-sensitive")
+  await setImmediate()
+  assert.match(JSON.stringify(warnings), /ENOENT/u)
+  assert.doesNotMatch(JSON.stringify(warnings), /client-sensitive/u)
+  assert.equal(opener(info, "client-sensitive"), true)
+  await setImmediate()
+  assert.equal(launches.length, 2)
+  assert.ok(launches.every(({ args }) => args.includes("--headless=new")))
+  assert.equal(pages.length, 1)
+})
+
+test("createThreadOpener：浏览器进程卡住时回收，下一次请求可重新启动", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { spawnImpl, launches, pages } = fakeChromium(t)
+  const opener = createThreadOpener({
+    isEnabled: () => true,
+    spawnImpl: (...args) => {
+      const child = spawnImpl(...args)
+      if (launches.length === 1) child.stdio[4].pause()
+      return child
+    },
+  })
+  t.after(() => opener.dispose())
+  const info = { jamId: "jam_hung", url: "https://capy.ai/thread/jam_hung" }
+  assert.equal(opener(info), true)
+  await setImmediate()
+  t.mock.timers.tick(20_000)
+  await setImmediate()
+  assert.equal(opener(info), true)
+  await setImmediate()
+  assert.equal(launches.length, 2)
+  assert.equal(pages.length, 1)
+})
+
+test("CapyAuthPlugin：open-on-ads 通过 ctx.magpie.option 实时生效（无需重建插件）", async (t) => {
   let openOnAdsToggle = false
-  const openedUrls = []
+  const { spawnImpl, pages, commands } = fakeChromium(t)
   const originalFetch = globalThis.fetch
   const sse = [
     "event: error",
@@ -135,12 +225,7 @@ test("CapyAuthPlugin：open-on-ads 通过 ctx.magpie.option 实时生效（无�
       prewarmDevice: false,
       deviceId: "device_1",
       proxy: false,
-      spawnImpl: (_cmd, args) => {
-        openedUrls.push(args.at(-1))
-        const child = new EventEmitter()
-        child.unref = () => {}
-        return child
-      },
+      spawnImpl,
     })
     const loader = await plugin.auth.loader(async () => auth, { id: "capy" })
 
@@ -153,7 +238,7 @@ test("CapyAuthPlugin：open-on-ads 通过 ctx.magpie.option 实时生效（无�
     const body1 = await res1.json()
     assert.equal(body1.error.code, "upstream_error")
     assert.match(body1.error.message, /线程链接: https:\/\/capy\.ai\/thread\/jam_/u)
-    assert.equal(openedUrls.length, 0)
+    assert.equal(pages.length, 0)
 
     openOnAdsToggle = true
     const res2 = await loader.fetch("https://api.capy.ai/api/v1/chat/completions", {
@@ -162,8 +247,11 @@ test("CapyAuthPlugin：open-on-ads 通过 ctx.magpie.option 实时生效（无�
       body: JSON.stringify({ model: "deepseek/deepseek-v4.1-flash-ads", messages: [{ role: "user", content: "hi again" }] }),
     })
     assert.equal(res2.status, 403)
-    assert.equal(openedUrls.length, 1)
-    assert.match(openedUrls[0], /^https:\/\/capy\.ai\/thread\/jam_/u)
+    await setImmediate()
+    assert.equal(pages.length, 1)
+    assert.match(pages[0].url, /^https:\/\/capy\.ai\/thread\/jam_/u)
+    assert.equal(commands.find((c) => c.method === "Storage.setCookies").params.cookies[0].value, "client-jwt")
+    assert.match((await res2.json()).error.message, /后台/u)
   } finally {
     plugin?.dispose?.()
     globalThis.fetch = originalFetch
