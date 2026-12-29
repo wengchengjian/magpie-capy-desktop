@@ -748,7 +748,10 @@ export class ToolBridgeHub {
       realtime: options.realtime,
       token: options.token,
       refreshToken: options.refreshToken,
-      accountKey: options.accountKey ?? ""
+      accountKey: options.accountKey ?? "",
+      isIdlePaused: typeof options.isIdlePaused === "function"
+        ? options.isIdlePaused
+        : () => this.hasPending(jamId),
     });
     this.sessions.set(jamId, session);
     session.start();

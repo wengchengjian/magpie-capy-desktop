@@ -52,6 +52,7 @@ export class JamSession {
   token;
   refreshToken;
   accountKey;
+  isIdlePaused;
   queue = new EventQueue();
   controller = new AbortController();
   iterator = null;
@@ -68,6 +69,7 @@ export class JamSession {
     this.token = options.token;
     this.refreshToken = options.refreshToken;
     this.accountKey = options.accountKey ?? "";
+    this.isIdlePaused = typeof options.isIdlePaused === "function" ? options.isIdlePaused : undefined;
   }
   start() {
     if (this.iterator || this.closed)
@@ -78,6 +80,7 @@ export class JamSession {
       jamId: this.jamId,
       accountKey: this.accountKey,
       signal: this.controller.signal,
+      ...this.isIdlePaused ? { isIdlePaused: this.isIdlePaused } : {},
       onSubscribed: () => {
         this.subscribed = true;
         this.resolveSubscribed?.();

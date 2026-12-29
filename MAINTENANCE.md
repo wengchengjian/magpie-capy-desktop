@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.24` |
+| 当前版本 | `0.3.25` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.14.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -16,16 +16,21 @@
 ## 二、当前状态（2026-12-29）
 
 ```text
-功能分支    feat/ux-polish
-版本        0.3.24
+功能分支    fix/anti-interruption
+版本        0.3.25
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.14.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 53 个协议实现） |
-| `tests/` | 47 个 / 657 条（`node --test` 全过） |
+| `tests/` | 48 个 / 661 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
+
+0.3.25 本地验证
+
+- 661 项测试通过（较 0.3.24 新增 4 条抗中断回归测试 `tests/capy-anti-interruption.test.mjs`），覆盖 `sessionJwt` 强制换新、`ToolBridgeHub` 挂起工具期间暂停实时流空闲超时、`RealtimeClient` 心跳重试容忍单次抖动、以及 `HeadlessDevice` 意外断链自动重连与并发 `AbortSignal` 隔离。
+- 插件检查（45/45）、文档检查（4/4）、错误码、UA、隐私扫描、评分卡与打包预演全过。
 
 0.3.24 本地验证
 
