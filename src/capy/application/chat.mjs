@@ -166,7 +166,7 @@ export class ChatUseCase {
       workspace = target?.workspace;
       key = reuseEntry.key ?? run.conversationKey ?? "";
       if (key && this.options.conversations) {
-        acquired = await this.options.conversations.acquire(key, { waitMs: 1500 });
+        acquired = await this.options.conversations.acquire(key, { waitMs: 1500, signal: run.signal });
         release = acquired.release;
         startGeneration = acquired.entry?.generation ?? 0;
         if (acquired.busy) {
@@ -264,7 +264,7 @@ export class ChatUseCase {
           allowShort: toolBridgeActive,
         });
         if (key) {
-          acquired = await this.options.conversations.acquire(key, { waitMs: 1500 });
+          acquired = await this.options.conversations.acquire(key, { waitMs: 1500, signal: run.signal });
           release = acquired.release;
           startGeneration = acquired.entry?.generation ?? 0;
           if (acquired.busy) {
@@ -1121,14 +1121,16 @@ export class ChatUseCase {
           emptyCount += 1;
           if (emptyCount >= 2 || attempt >= limit - 1)
             return "missing";
-          await new Promise((resolve) => setTimeout(resolve, 200));
+          if (!await sleepWithSignal(200, signal))
+            return "aborted";
           continue;
         }
         if (isAccountSuspended(error) || isAuthError(error) || (error instanceof CapyError && (error.kind === "insufficient_quota" || error.status === 402 || error.status === 403 || error.status === 429)))
           throw error;
         lastProbeError = true;
         if (attempt < limit - 1) {
-          await new Promise((resolve) => setTimeout(resolve, 200));
+          if (!await sleepWithSignal(200, signal))
+            return "aborted";
           continue;
         }
         return "probe_error";
@@ -1146,8 +1148,8 @@ export class ChatUseCase {
       const idle = (value) => value === "idle" || value === "done";
       if ((idle(status) || idle(runStatus)) && status !== "working" && status !== "running" && runStatus !== "running" && runStatus !== "working")
         return "idle";
-      if (attempt < limit - 1)
-        await new Promise((resolve) => setTimeout(resolve, 200));
+      if (attempt < limit - 1 && !await sleepWithSignal(200, signal))
+        return "aborted";
     }
     return lastProbeError ? "probe_error" : "busy";
   }
@@ -1163,8 +1165,8 @@ export class ChatUseCase {
       const idle = (value) => value === "idle" || value === "done";
       if ((idle(status) || idle(runStatus)) && status !== "working" && status !== "running" && runStatus !== "running" && runStatus !== "working")
         return true;
-      if (attempt < 9)
-        await new Promise((resolve) => setTimeout(resolve, 200));
+      if (attempt < 9 && !await sleepWithSignal(200, signal))
+        return false;
     }
     return false;
   }
@@ -1282,16 +1284,34 @@ function mapJamError(code, message) {
     return new CapyError("model_not_found", message, { detail: code });
   return new CapyError("upstream_error", message, { detail: code });
 }
+function sleepWithSignal(ms, signal) {
+  if (signal?.aborted)
+    return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve(true);
+    }, Math.max(1, ms));
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
 function enhanceAdsError(error, jamId, onAdsRequired) {
   if (!isAdsGateError(error))
     return error;
   const url = jamId ? threadUrl(jamId) : "";
+  let opened = false;
   if (url) {
     try {
-      onAdsRequired?.({ jamId, url, error });
+      opened = onAdsRequired?.({ jamId, url, error }) === true;
     } catch {}
   }
-  const base = "Capy 免费广告模型需要先在网页或桌面端打开该线程加载广告后再重试，或切换其他模型";
+  const base = opened
+    ? "Capy 免费广告模型需要先在网页或桌面端加载广告（已自动打开浏览器，加载完成后重试即可），或切换其他模型"
+    : "Capy 免费广告模型需要先在网页或桌面端打开该线程加载广告后再重试，或切换其他模型（可在 Magpie 插件选项开启「广告校验触发时打开线程页」）";
   const nextMessage = url ? `${base}\n线程链接: ${url}` : base;
   return new CapyError("upstream_error", nextMessage, {
     status: 403,

@@ -1,4 +1,5 @@
 import { CapyError } from "./errors.mjs";
+import { modelDisplayName } from "../adapters/capy/static-catalog.mjs";
 export const EXTRA_FREE_MODELS = [
   {
     id: "zai/glm-5.3-flash-ads",
@@ -11,6 +12,7 @@ export const EXTRA_FREE_MODELS = [
     reasoningModes: ["none", "low", "high", "max"]
   }
 ];
+const EXTRA_FREE_BY_ID = new Map(EXTRA_FREE_MODELS.map((model) => [model.id, model]));
 const FREE_MODEL_IDS = new Set([
   "particle/particle-1",
   ...EXTRA_FREE_MODELS.map(model => model.id),
@@ -34,9 +36,19 @@ function normalizeModes(modes) {
   }
   return [...seen];
 }
+function friendlyNameOf(id, rawName, isAds) {
+  const trimmed = String(rawName ?? "").trim();
+  const baseName = trimmed && trimmed !== id
+    ? trimmed
+    : EXTRA_FREE_BY_ID.get(id)?.name || modelDisplayName(id) || id;
+  if (isAds && baseName !== id && !/\b(?:ads|free)\b/iu.test(baseName))
+    return `${baseName} (Free with ads)`;
+  return baseName;
+}
 export function describeModel(raw, options) {
   const id = String(raw.id).trim();
-  const name = String(raw.name ?? "").trim() || id;
+  const isAds = raw.ads === true || /-ads$/iu.test(id);
+  const name = friendlyNameOf(id, raw.name, isAds);
   const reasoningModes = normalizeModes(raw.reasoningModes);
   return {
     id,
@@ -79,7 +91,38 @@ export function resolveModelId(requested, models) {
   const byName = models.find((model) => normalize(model.name) === norm || normalize(model.id) === norm);
   if (byName)
     return byName.id;
-  throw new CapyError("model_not_found", `Capy 不认识模型 "${wanted}"`, { detail: wanted });
+  const suggestions = suggestModels(target, models);
+  const hint = suggestions.length > 0 ? `（当前账号可用相近模型：${suggestions.join("、")}）` : "";
+  throw new CapyError("model_not_found", `Capy 不认识模型 "${wanted}"${hint}`, { detail: wanted });
+}
+function suggestModels(target, models) {
+  const norm = (value) => String(value ?? "").toLowerCase().replace(/[\s._-]+/gu, "");
+  const tokens = (value) => String(value ?? "").toLowerCase().split(/[^a-z0-9]+/u).filter((part) => part.length >= 2);
+  const targetNorm = norm(target);
+  const targetTokens = new Set(tokens(target));
+  const targetShort = norm(target.split("/").pop() ?? target);
+  const scored = [];
+  for (const model of models) {
+    const idNorm = norm(model.id);
+    const shortNorm = norm(model.id.split("/").pop() ?? model.id);
+    const nameNorm = norm(model.name);
+    let score = 0;
+    if (targetShort && (shortNorm.startsWith(targetShort) || targetShort.startsWith(shortNorm)))
+      score += 6;
+    else if (targetShort && (idNorm.includes(targetShort) || nameNorm.includes(targetShort)))
+      score += 4;
+    if (targetNorm && (idNorm.includes(targetNorm) || targetNorm.includes(idNorm)))
+      score += 3;
+    const modelTokens = tokens(`${model.id} ${model.name}`);
+    for (const token of modelTokens) {
+      if (targetTokens.has(token))
+        score += 2;
+    }
+    if (score > 0)
+      scored.push({ id: model.id, score, free: Boolean(model.free) });
+  }
+  scored.sort((a, b) => b.score - a.score || Number(b.free) - Number(a.free) || a.id.localeCompare(b.id));
+  return scored.slice(0, 3).map((item) => item.id);
 }
 function ambiguousModel(wanted, candidates) {
   const ids = candidates.map((model) => model.id);

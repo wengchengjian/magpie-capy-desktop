@@ -23,9 +23,16 @@ export class LoginUseCase {
     const jwt = await this.options.app.sessionJwt(clerk, signal);
     const me = await this.options.app.me(jwt, signal, clientId);
     const orgs = await this.options.app.organizations(jwt, signal, clientId);
-    const orgId = pickOrg(orgs, credential.orgId, me.preferredOrgId);
+    const envOrg = String(this.options.orgId ?? process.env.MAGPIE_CAPY_ORG_ID ?? "").trim();
+    const orgId = pickOrg(orgs, credential.orgId, me.preferredOrgId, envOrg);
     if (!orgId) {
-      throw new CapyError("invalid_request", orgs.length > 1 ? "这个 Capy 账号有多个组织，请先选一个组织再登录（暂不支持在登录时选择组织）" : "这个 Capy 账号没有组织（org），请先在 Capy 里完成初始化");
+      const list = orgs.map((org) => org.name ? `${org.name} (${org.id})` : org.id).join("、");
+      throw new CapyError(
+        "invalid_request",
+        orgs.length > 1
+          ? `这个 Capy 账号有多个组织（${list}），请设置环境变量 MAGPIE_CAPY_ORG_ID=<组织ID> 或先在 Capy 网页选中目标组织后重试`
+          : "这个 Capy 账号没有组织（org），请先在 Capy 里完成初始化",
+      );
     }
     const key = await this.options.app.mintApiKey(jwt, orgId, this.options.apiKeyName ?? "magpie-plugin", signal, clientId);
     const uid = String(me.id || credential.userId).trim();
@@ -44,17 +51,19 @@ export class LoginUseCase {
   }
 }
 
-function pickOrg(orgs, fromCredential, preferred) {
-  const ids = orgs.map((org) => org.id);
-  const wanted = String(fromCredential ?? "").trim();
-  if (wanted && ids.includes(wanted))
-    return wanted;
-  const pref = String(preferred ?? "").trim();
-  if (pref && ids.includes(pref))
-    return pref;
-  if (ids.length === 1)
-    return ids[0] ?? "";
-  return "";
+function pickOrg(orgs, fromCredential, preferred, fromEnv = "") {
+  const match = (value) => {
+    const wanted = String(value ?? "").trim();
+    if (!wanted)
+      return "";
+    const byId = orgs.find((org) => org.id === wanted);
+    if (byId)
+      return byId.id;
+    const lower = wanted.toLowerCase();
+    const byName = orgs.filter((org) => typeof org.name === "string" && org.name.trim().toLowerCase() === lower);
+    return byName.length === 1 ? byName[0].id : "";
+  };
+  return match(fromEnv) || match(fromCredential) || match(preferred) || (orgs.length === 1 ? orgs[0]?.id ?? "" : "");
 }
 
 function accountNameOf(me) {

@@ -118,7 +118,12 @@ function runCli(command, args, { cwd, timeoutMs }) {
 
 async function checkGatewayModels(gateway, wantedModels) {
   const url = `${gateway.replace(/\/+$/u, "")}/v1/models`
-  const response = await fetch(url, { signal: AbortSignal.timeout(5_000) })
+  let response
+  try {
+    response = await fetch(url, { signal: AbortSignal.timeout(5_000) })
+  } catch (error) {
+    throw new Error(`无法连接本地 Magpie 网关 ${url}（${error instanceof Error ? error.message : String(error)}）；请先启动 Magpie 或用 --gateway 指定地址`)
+  }
   if (!response.ok)
     throw new Error(`Magpie 网关 ${url} 返回 HTTP ${response.status}`)
   const body = await response.json()
@@ -196,8 +201,10 @@ async function main() {
 
   let passed = 0
   let failed = 0
+  let totalMs = 0
   for (const item of cases) {
     const result = await runCli(item.command, item.args, { cwd: ROOT, timeoutMs: opts.timeoutMs })
+    totalMs += result.durationMs
     const ok = result.code === 0 && !result.timedOut && result.stdout.includes(item.expect)
     if (ok) {
       passed += 1
@@ -208,7 +215,7 @@ async function main() {
     }
   }
 
-  console.log(`\n结果: 通过 ${passed} · 失败 ${failed}`)
+  console.log(`\n结果: 通过 ${passed} · 失败 ${failed} · 总耗时 ${(totalMs / 1000).toFixed(1)}s`)
   if (failed > 0) process.exit(1)
 }
 
