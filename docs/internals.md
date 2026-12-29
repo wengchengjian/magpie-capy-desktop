@@ -273,6 +273,7 @@
 | 变量 | 作用 |
 |---|---|
 | `MAGPIE_CAPY_PROVIDER_ID` | 覆盖 provider id（默认 `capy`） |
+| `MAGPIE_CAPY_ORG_ID` | 多组织账号登录时指定组织 id 或组织名 |
 | `MAGPIE_CAPY_PROJECT_ID` | 固定项目 id；不设时按 `x-magpie-work-dir` 自动匹配 |
 | `MAGPIE_CAPY_DEVICE_ID` | 固定 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`）；不设时自动选择匹配工作区的已连接设备 |
 | `MAGPIE_CAPY_WORKSPACE` | 固定工作区：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；不设时自动匹配 `linked`，匹配不到才用 `{ kind: "worktree" }` |

@@ -117,6 +117,7 @@ function normalizeEntry(raw, accountKey, now, ttlMs) {
 export class ConversationRegistry {
   entries = new Map;
   responses = new Map;
+  waiters = new Map;
   ttlMs;
   max;
   now;
@@ -324,10 +325,70 @@ export class ConversationRegistry {
     };
   }
 
-  async acquire(key, { waitMs = 0 } = {}) {
+  notifyWaiters(key) {
+    const queue = this.waiters.get(key);
+    if (!queue || queue.size === 0)
+      return;
+    const next = queue.values().next().value;
+    if (next) {
+      queue.delete(next);
+      if (queue.size === 0)
+        this.waiters.delete(key);
+      next();
+    }
+  }
+
+  waitForRelease(key, remainingMs, signal) {
+    if (signal?.aborted)
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    return new Promise((resolve, reject) => {
+      let queue = this.waiters.get(key);
+      if (!queue) {
+        queue = new Set();
+        this.waiters.set(key, queue);
+      }
+      let settled = false;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        queue.delete(wake);
+        if (queue.size === 0)
+          this.waiters.delete(key);
+        if (onAbort && signal)
+          signal.removeEventListener("abort", onAbort);
+      };
+      const wake = () => {
+        if (settled)
+          return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      let onAbort = null;
+      if (signal) {
+        onAbort = () => {
+          if (settled)
+            return;
+          settled = true;
+          cleanup();
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      let timer = setTimeout(wake, Math.max(1, remainingMs));
+      timer.unref?.();
+      queue.add(wake);
+    });
+  }
+
+  async acquire(key, { waitMs = 0, signal } = {}) {
     this.sweep();
     const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
     for (;;) {
+      if (signal?.aborted)
+        throw new DOMException("Aborted", "AbortError");
       const entry = this.entries.get(key);
       if (!entry) {
         const created = {
@@ -347,9 +408,10 @@ export class ConversationRegistry {
         entry.busy = true;
         return this.makeLease(key, entry);
       }
-      if (Date.now() >= deadline)
+      const remaining = deadline - Date.now();
+      if (remaining <= 0)
         return { entry, busy: true, release: () => {} };
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await this.waitForRelease(key, remaining, signal);
     }
   }
 
@@ -384,6 +446,7 @@ export class ConversationRegistry {
       entry.dropped = true;
       this.entries.delete(key);
     }
+    this.notifyWaiters(key);
   }
 
   bind(key, patch) {
@@ -435,6 +498,7 @@ export class ConversationRegistry {
     this.entries.delete(key);
     if (entry.accountKey)
       this.persistAccount(entry.accountKey);
+    this.notifyWaiters(key);
     return true;
   }
 
@@ -445,6 +509,7 @@ export class ConversationRegistry {
     this.entries.delete(key);
     if (entry?.accountKey)
       this.persistAccount(entry.accountKey);
+    this.notifyWaiters(key);
   }
 
   bindResponse(responseId, entry) {

@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.24 — 2026-12-29
+
+**全面优化模型展示、额度卡片、登录引导、错误提示与首轮/取消响应体验**
+
+- 优化免费 `-ads` 模型展示名与找不到模型时的错误提示：`describeModel` 为缺少友好名的 `-ads` 模型（如 `deepseek/deepseek-v4.1-flash-1214-ads`、`zai/glm-5.3-flash-ads`）自动补全人类可读名称与 `(Free with ads)` 标签；`resolveModelId` 命中 `model_not_found` 时自动推荐当前账号下最多 3 个相近模型 ID。
+- 优化额度卡片与 Token 展示：十亿级 Token 用 `B` 单位显示（不再出现 `4119.5M`），支持 `limitDollars`/`usedDollars` 计算真实进度条并兼容 `remainingCents` 字段。
+- 降低登录门槛：Cookie 登录直接兼容 DevTools 复制的 `cURL`（`-H 'cookie: ...'` / `-b '...'`）、多行 `Request Headers`、引号包裹串与裸 `__client` JWT；多组织账号支持通过 `MAGPIE_CAPY_ORG_ID`（ID 或组织名）指定，未选中时报错直接列出所有可用组织与 ID；本机导入缺少桌面文件时提示可直接改用浏览器/Cookie 登录。
+- 优化首轮与取消响应速度：`loader` 初始化时提前预热无头设备与目录（降低冷启动首字延迟）；`ConversationRegistry.acquire` 由 50ms 轮询改为 0ms 事件唤醒并支持 `AbortSignal` 即时取消；`threadState` / `waitForIdle` 探测休眠支持取消信号立即中断；广告校验报错按是否已自动打开浏览器给出差异化操作提示。
+- 新增 `tests/capy-ux.test.mjs`（6 条）并增强 `scripts/smoke-codex-claude-ads.mjs` 网关不可达提示与总耗时汇总。
+
 ## 0.3.23 — 2026-12-29
 
 **修复代码审查发现的多项功能与性能 Bug，补齐 Codex / Claude 使用 Capy DeepSeek `-ads` 模型测试**

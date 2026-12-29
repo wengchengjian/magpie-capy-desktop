@@ -910,8 +910,24 @@ export const STATIC_CATALOG = [
 
 const catalogById = new Map(STATIC_CATALOG.map(model => [model.id, model]));
 
+export function modelDisplayName(id) {
+  const key = String(id ?? "").trim();
+  if (!key)
+    return "";
+  const exact = catalogById.get(key);
+  if (exact?.name)
+    return exact.name;
+  const base = key.replace(/-ads$/iu, "");
+  if (base !== key) {
+    const baseModel = catalogById.get(base);
+    if (baseModel?.name)
+      return baseModel.name;
+  }
+  return "";
+}
+
 export function modelContext({ id, route, billing }) {
-  const model = catalogById.get(id);
+  const model = catalogById.get(id) ?? catalogById.get(String(id ?? "").replace(/-ads$/iu, ""));
   const seats = model?.seatContexts;
   if (!seats || route !== "member_seat")
     return model?.context;

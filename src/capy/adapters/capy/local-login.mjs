@@ -16,7 +16,7 @@ function readJson(file, label) {
   try {
     text = fs.readFileSync(file, "utf8");
   } catch {
-    throw new CapyError("sign_in_required", `未找到 Capy 的 ${label}，请先在 Capy 桌面端登录`);
+    throw new CapyError("sign_in_required", `未找到 Capy 的 ${label}，请先在 Capy 桌面端登录，或改用「浏览器登录」/「粘贴 Cookie 登录」`);
   }
   try {
     const value = JSON.parse(text);

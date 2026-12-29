@@ -34,23 +34,46 @@ export class UsageUseCase {
   }
 }
 
+function finiteNumber(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean")
+    return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
 export function buildUsage(usageData, balance) {
   const data = usageData && typeof usageData === "object" ? usageData : {};
   const wallet = balance && typeof balance === "object" ? balance : {};
   const windows = [];
   const currency = String(wallet.currency ?? "USD").toUpperCase();
   const unlimited = wallet.unlimited === true;
-  const remaining = wallet.remainingDollars;
-  const hasRemaining = remaining !== null && remaining !== undefined && Number.isFinite(Number(remaining));
+  const remainingDollars = finiteNumber(wallet.remainingDollars);
+  const remainingCents = finiteNumber(wallet.remainingCents);
+  const remaining = remainingDollars !== null ? remainingDollars : remainingCents !== null ? remainingCents / 100 : null;
+  const hasRemaining = remaining !== null;
+  const limitDollars = finiteNumber(wallet.limitDollars ?? wallet.totalDollars ?? wallet.monthlyLimitDollars);
+  const usedDollars = finiteNumber(wallet.usedDollars ?? wallet.spentDollars);
+  const totalDollars = limitDollars !== null && limitDollars > 0
+    ? limitDollars
+    : hasRemaining && usedDollars !== null && usedDollars >= 0 && usedDollars + remaining > 0
+      ? usedDollars + remaining
+      : null;
   const resetsAt = isoOf(wallet.periodEnd);
   if (unlimited) {
     windows.push(usageWindow({ name: "余额", used: 0, display: "无限额度", unit: currency }));
   } else if (hasRemaining) {
-    const value = Number(remaining);
+    const usedPct = totalDollars !== null
+      ? Math.max(0, Math.min(100, Math.round(((totalDollars - remaining) / totalDollars) * 100)))
+      : remaining > 0 ? 0 : 100;
+    const display = remaining <= 0
+      ? "余额已用尽"
+      : totalDollars !== null
+        ? `${money(remaining, currency)} / ${money(totalDollars, currency)} 可用`
+        : `${money(remaining, currency)} 可用`;
     windows.push(usageWindow({
       name: "余额",
-      used: value > 0 ? 0 : 100,
-      display: value > 0 ? `${money(value, currency)} 可用` : "余额已用尽",
+      used: usedPct,
+      display,
       unit: currency,
       ...resetsAt ? { resetsAt } : {}
     }));
@@ -69,7 +92,7 @@ export function buildUsage(usageData, balance) {
   return buildUsageShape({
     windows,
     ...unlimited ? { plan: "Unlimited" } : {},
-    ...hasRemaining ? { balance: money(Number(remaining), currency) } : {}
+    ...hasRemaining ? { balance: money(remaining, currency) } : {}
   });
 }
 
@@ -104,6 +127,8 @@ function tokensText(tokens) {
   const compact = (value) => {
     if (!Number.isFinite(value))
       return "0";
+    if (value >= 1e9)
+      return `${(value / 1e9).toFixed(2)}B`;
     if (value >= 1e6)
       return `${(value / 1e6).toFixed(1)}M`;
     if (value >= 1000)

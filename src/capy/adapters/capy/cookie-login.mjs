@@ -28,10 +28,44 @@ function sessionPairsOf(text) {
   return [...pairsOf(text)];
 }
 
+function looksLikeJwt(text) {
+  const parts = String(text ?? "").trim().split(".");
+  return parts.length === 3 && parts[0].startsWith("eyJ") && Boolean(parts[1]) && Boolean(parts[2]);
+}
+
+function unwrapQuotes(text) {
+  const trimmed = String(text ?? "").trim();
+  if (trimmed.length >= 2 && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))))
+    return trimmed.slice(1, -1).trim();
+  return trimmed;
+}
+
+function extractCookieHeader(raw) {
+  const text = unwrapQuotes(raw);
+  if (!text)
+    return "";
+  // Copy as cURL (bash / cmd): -b '...' or -H 'cookie: ...' / --cookie '...'
+  const curlFlag = /(?:^|\s)(?:-b|--cookie)\s+(?:'([^']+)'|"([^"]+)")/iu.exec(text);
+  if (curlFlag)
+    return (curlFlag[1] ?? curlFlag[2] ?? "").trim();
+  const curlHeader = /(?:^|\s)(?:-H|--header)\s+(?:'\s*cookie\s*:\s*([^']+)'|"\s*cookie\s*:\s*([^"]+)")/iu.exec(text);
+  if (curlHeader)
+    return (curlHeader[1] ?? curlHeader[2] ?? "").trim();
+  // Multi-line DevTools Request Headers block
+  if (/[\r\n]/u.test(text)) {
+    const lineMatch = /^\s*cookie\s*:\s*(.+)$/imu.exec(text);
+    if (lineMatch)
+      return unwrapQuotes(lineMatch[1]);
+  }
+  return text;
+}
+
 function pairsOf(input) {
-  const text = input.trim();
+  const text = extractCookieHeader(input);
   if (!text)
     throw new CapyError("invalid_request", "Cookie 输入不能为空");
+  if (!text.includes("=") && !looksLikeJson(text) && looksLikeJwt(text))
+    return new Map([["__client", text]]);
   let value = text;
   if (text.startsWith("[") || text.startsWith("{")) {
     try {
@@ -93,8 +127,8 @@ function jwtPayload(token, label) {
 }
 
 export function combineCookieInputs(clerkCookie, sessionCookie) {
-  const first = clerkCookie.trim();
-  const second = sessionCookie.trim();
+  const first = extractCookieHeader(clerkCookie);
+  const second = unwrapQuotes(sessionCookie);
   if (!first)
     return second;
   if (!second)
@@ -104,11 +138,12 @@ export function combineCookieInputs(clerkCookie, sessionCookie) {
     const secondPairs = looksLikeJson(second) ? [...pairsOf(second)] : sessionPairsOf(second);
     return serialize(dedupe([...firstPairs, ...secondPairs]));
   }
+  const normalizedFirst = !first.includes("=") && looksLikeJwt(first) ? `__client=${first}` : first;
   if (!second.includes("=")) {
     const isJwt = second.startsWith("eyJ") || second.split(".").length === 3;
-    return isJwt ? `${first}; __session=${second}` : `${first}; sessionId=${second}`;
+    return isJwt ? `${normalizedFirst}; __session=${second}` : `${normalizedFirst}; sessionId=${second}`;
   }
-  return `${first}; ${second}`;
+  return `${normalizedFirst}; ${second}`;
 }
 
 export function cookieCredentialOf(input) {

@@ -605,6 +605,11 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
       async loader(getAuth) {
         const auth = await getAuth()
         if (!auth || auth.type !== "oauth") return {}
+        if (prewarmDevice) {
+          try {
+            prewarm(sessionOfAuth(auth))
+          } catch {}
+        }
         return {
           baseURL: BASE,
           apiKey: auth.access,
