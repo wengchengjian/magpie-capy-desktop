@@ -94,6 +94,22 @@ export function isAuthError(value) {
   return isCapyError(value) && (value.kind === "sign_in_required" || value.kind === "session_expired");
 }
 
+const ADS_GATE_CODE_RE = /ads[_-]?(?:required|blocked|limit|gate)/iu;
+const ADS_GATE_MESSAGE_RE = /ads pay for this free model/iu;
+
+export function isAdsGateMatch(code, message) {
+  return ADS_GATE_CODE_RE.test(String(code ?? "")) || ADS_GATE_MESSAGE_RE.test(String(message ?? ""));
+}
+
+export function isAdsGateError(error) {
+  if (!error)
+    return false;
+  return isAdsGateMatch(
+    typeof error.detail === "string" ? error.detail : typeof error.code === "string" ? error.code : "",
+    typeof error.message === "string" ? error.message : "",
+  );
+}
+
 export function mapUpstream(status, body, fallback = "", retryAfterMs) {
   const tag = tagOf(body);
   const code = codeOf(body);

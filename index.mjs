@@ -4,7 +4,6 @@
 // 通过无头设备隧道把 magpie 的 OpenAI 兼容请求转成 Capy 原生线程与 SSE。
 // 协议实现参考 baiz329/magpie-capy-server（MIT），详见 NOTICE.md 与 docs/internals.md。
 
-import { spawn } from "node:child_process"
 import { createRefreshLock } from "./src/refresh-lock.mjs"
 import { createUsageCache } from "./src/usage-cache.mjs"
 import { uidOf } from "./src/credential.mjs"
@@ -30,6 +29,7 @@ import { RealtimeClient } from "./src/capy/adapters/capy/realtime-client.mjs"
 import { ConsoleLogger } from "./src/capy/adapters/platform/console-logger.mjs"
 import { createGuardedFetch } from "./src/capy/adapters/platform/guarded-fetch.mjs"
 import { MemoryCache } from "./src/capy/adapters/platform/memory-cache.mjs"
+import { createThreadOpener } from "./src/capy/adapters/platform/open-url.mjs"
 import { createProxyFetch, describeProxy, resolveProxyUrl } from "./src/capy/adapters/platform/proxy-fetch.mjs"
 import { SystemClock } from "./src/capy/adapters/platform/system-clock.mjs"
 import { estimateTokens, estimateTokensOfMessages } from "./src/capy/adapters/platform/token-estimate.mjs"
@@ -82,6 +82,7 @@ const SDK = "@ai-sdk/openai-compatible"
 const REFRESH_LEAD_MS = 24 * 3600_000
 const MAX_CONCURRENCY = 2
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
+const UTF8_DECODER = new TextDecoder()
 const SESSION_HEADER = "x-capy-session"
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNTllMGIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlYTU4MGMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTExODI3Ii8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDIiIGZpbGw9InVybCgjZykiLz48dGV4dCB4PSI2NCIgeT0iODIiIGZvbnQtc2l6ZT0iNTQiIGZvbnQtZmFtaWx5PSJzeXN0ZW0tdWksc2Fucy1zZXJpZiIgZm9udC13ZWlnaHQ9IjgwMCIgZmlsbD0iI2ZmZmZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+QzwvdGV4dD48L3N2Zz4="
 const MODELS = [...STATIC_CATALOG, ...EXTRA_FREE_MODELS]
@@ -145,7 +146,7 @@ async function readBodyText(input, init) {
   }
   if (init.body instanceof Uint8Array) {
     assertBodySize(init.body.byteLength)
-    return new TextDecoder().decode(init.body)
+    return UTF8_DECODER.decode(init.body)
   }
   const stream = init.body
     ? new Response(init.body).body
@@ -173,7 +174,7 @@ async function readBodyText(input, init) {
     merged.set(chunk, offset)
     offset += chunk.byteLength
   }
-  return new TextDecoder().decode(merged)
+  return UTF8_DECODER.decode(merged)
 }
 
 async function readJsonBody(input, init) {
@@ -351,36 +352,19 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const tools = new PromptToolBridge()
   const workspaceResolver = new WorkspaceResolver({ app, clock })
   const openOnAdsEnv = String(process.env.MAGPIE_CAPY_OPEN_ON_ADS ?? "").trim().toLowerCase()
-  const openOnAds = _options?.openOnAds === true
-    || _ctx?.options?.["open-on-ads"] === true
-    || openOnAdsEnv === "1"
-    || openOnAdsEnv === "true"
-    || openOnAdsEnv === "on"
-  const openedAdsAt = new Map()
-  const openThreadInBrowser = ({ jamId, url }) => {
-    if (!openOnAds || !jamId || !url || !/^[A-Za-z0-9_-]+$/u.test(jamId))
-      return
-    const now = clock.now()
-    const last = openedAdsAt.get(jamId) ?? 0
-    if (now - last < 60_000)
-      return
-    openedAdsAt.set(jamId, now)
-    if (openedAdsAt.size > 64) {
-      const oldest = openedAdsAt.keys().next().value
-      if (oldest !== undefined) openedAdsAt.delete(oldest)
-    }
-    try {
-      const child = process.platform === "win32"
-        ? spawn("cmd.exe", ["/c", "start", "", url], { windowsHide: true, stdio: "ignore", detached: true })
-        : process.platform === "darwin"
-          ? spawn("open", [url], { stdio: "ignore", detached: true })
-          : spawn("xdg-open", [url], { stdio: "ignore", detached: true })
-      child.unref()
-      logger.event("ads_thread_opened", { jamId, url })
-    } catch (error) {
-      logger.warn("自动打开 Capy 线程网页失败", { jamId, message: error instanceof Error ? error.message : String(error) })
-    }
+  const openOnAdsEnvEnabled = openOnAdsEnv === "1" || openOnAdsEnv === "true" || openOnAdsEnv === "on"
+  const isOpenOnAdsEnabled = () => {
+    const live = _ctx?.magpie?.option?.(providerId, "open-on-ads")
+    if (typeof live === "boolean")
+      return live
+    return _options?.openOnAds === true || openOnAdsEnvEnabled
   }
+  const openThreadInBrowser = createThreadOpener({
+    isEnabled: isOpenOnAdsEnabled,
+    clock,
+    logger,
+    ...typeof _options?.spawnImpl === "function" ? { spawnImpl: _options.spawnImpl } : {},
+  })
   const chat = new ChatUseCase({
     app,
     publicApi,

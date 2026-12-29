@@ -1,27 +1,16 @@
 import { CapyError } from "../domain/errors.mjs";
 const DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 const LINE_BREAK = /\r\n|\r|\n/u;
+const FRAME_BOUNDARY = /\r\n\r\n|\r\n[\r\n]|\r\r\n|\r\r|\n\r\n|\n[\r\n]/u;
 const RETRY_DIGITS = /^\d+$/u;
-const utf8 = new TextEncoder;
 function byteLength(text) {
-  return utf8.encode(text).length;
+  return Buffer.byteLength(text, "utf8");
 }
 function findFrameBoundary(buffer) {
-  let cursor = 0;
-  for (;; ) {
-    const first = LINE_BREAK.exec(buffer.slice(cursor));
-    if (!first)
-      return null;
-    const start = cursor + first.index;
-    const afterFirst = start + first[0].length;
-    const second = LINE_BREAK.exec(buffer.slice(afterFirst));
-    if (!second)
-      return null;
-    if (second.index === 0) {
-      return { index: start, length: first[0].length + second[0].length };
-    }
-    cursor = afterFirst;
-  }
+  const match = FRAME_BOUNDARY.exec(buffer);
+  if (!match)
+    return null;
+  return { index: match.index, length: match[0].length };
 }
 
 export class SseParser {

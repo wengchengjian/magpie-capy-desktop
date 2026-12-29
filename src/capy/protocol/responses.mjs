@@ -1,6 +1,8 @@
 import { CapyError, toOpenAiError } from "../domain/errors.mjs";
 import { createStreamLifecycle } from "./stream-lifecycle.mjs";
 
+const UTF8_ENCODER = new TextEncoder();
+
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -221,6 +223,7 @@ export function parseResponsesRequest(body) {
     ...reasoningEffort ? { reasoningEffort } : {},
     ...tools ? { tools } : {},
     ...toolChoice !== undefined ? { toolChoice } : {},
+    ...typeof body.parallel_tool_calls === "boolean" ? { parallelToolCalls: body.parallel_tool_calls } : {},
     ...typeof body.previous_response_id === "string" && body.previous_response_id
       ? { previousResponseId: body.previous_response_id }
       : {},
@@ -304,17 +307,18 @@ function sse(event, data) {
 }
 
 export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
-  const encoder = new TextEncoder;
   const iterator = events[Symbol.asyncIterator]();
   const lifecycle = createStreamLifecycle(iterator, onCancel, onFinish);
   let started = false;
   let seq = 0;
   let reasoningIndex = -1;
+  let reasoningClosed = false;
   let messageIndex = -1;
   let nextIndex = 0;
   let reasoningId = "";
   let messageId = "";
   let reasoningText = "";
+  let totalReasoningText = "";
   let text = "";
   let toolText = "";
   let emittedText = false;
@@ -324,7 +328,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
     async pull(controller) {
       if (lifecycle.closed)
         return;
-      const push = (event, data) => lifecycle.enqueue(controller, encoder.encode(sse(event, { ...data, sequence_number: seq++ })));
+      const push = (event, data) => lifecycle.enqueue(controller, UTF8_ENCODER.encode(sse(event, { ...data, sequence_number: seq++ })));
       const sendCreated = () => {
         if (started)
           return true;
@@ -334,13 +338,45 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
           response: responseBody(meta, "in_progress", []),
         });
       };
+      const closeReasoning = () => {
+        if (reasoningIndex < 0 || reasoningClosed)
+          return true;
+        reasoningClosed = true;
+        if (!push("response.reasoning_summary_text.done", {
+          type: "response.reasoning_summary_text.done",
+          item_id: reasoningId,
+          output_index: reasoningIndex,
+          summary_index: 0,
+          text: reasoningText,
+        }))
+          return false;
+        if (!push("response.reasoning_summary_part.done", {
+          type: "response.reasoning_summary_part.done",
+          item_id: reasoningId,
+          output_index: reasoningIndex,
+          summary_index: 0,
+          part: { type: "summary_text", text: reasoningText },
+        }))
+          return false;
+        const item = reasoningItem(reasoningId, reasoningText);
+        if (!push("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: reasoningIndex,
+          item,
+        }))
+          return false;
+        items.set(reasoningIndex, item);
+        return true;
+      };
       const startReasoning = () => {
-        if (reasoningIndex >= 0)
+        if (reasoningIndex >= 0 && !reasoningClosed)
           return true;
         if (!sendCreated())
           return false;
         reasoningIndex = nextIndex++;
-        reasoningId = `rs_${meta.id}`;
+        reasoningClosed = false;
+        reasoningText = "";
+        reasoningId = reasoningIndex === 0 ? `rs_${meta.id}` : `rs_${meta.id}_${reasoningIndex}`;
         if (!push("response.output_item.added", {
           type: "response.output_item.added",
           output_index: reasoningIndex,
@@ -358,7 +394,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
       const startMessage = () => {
         if (messageIndex >= 0)
           return true;
-        if (!sendCreated())
+        if (!sendCreated() || !closeReasoning())
           return false;
         messageIndex = nextIndex++;
         messageId = `msg_${meta.id}`;
@@ -381,29 +417,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
           return;
         sendCreated();
         const output = [];
-        if (reasoningIndex >= 0) {
-          push("response.reasoning_summary_text.done", {
-            type: "response.reasoning_summary_text.done",
-            item_id: reasoningId,
-            output_index: reasoningIndex,
-            summary_index: 0,
-            text: reasoningText,
-          });
-          push("response.reasoning_summary_part.done", {
-            type: "response.reasoning_summary_part.done",
-            item_id: reasoningId,
-            output_index: reasoningIndex,
-            summary_index: 0,
-            part: { type: "summary_text", text: reasoningText },
-          });
-          const item = reasoningItem(reasoningId, reasoningText);
-          push("response.output_item.done", {
-            type: "response.output_item.done",
-            output_index: reasoningIndex,
-            item,
-          });
-          items.set(reasoningIndex, item);
-        }
+        closeReasoning();
         if (messageIndex >= 0) {
           push("response.output_text.done", {
             type: "response.output_text.done",
@@ -430,7 +444,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
         for (const [index, item] of [...items.entries()].sort((left, right) => left[0] - right[0]))
           output[index] = item;
         const textTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(text + toolText) : 0;
-        const reasoningTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(reasoningText) : 0;
+        const reasoningTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(totalReasoningText) : 0;
         const completionTokens = usage?.completionTokens ?? textTokens + reasoningTokens;
         push("response.completed", {
           type: "response.completed",
@@ -475,8 +489,13 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
           }
           const event = step.value;
           if (event.type === "reasoning") {
+            if (!startReasoning()) {
+              await lifecycle.abort(controller);
+              return;
+            }
             reasoningText += event.text;
-            if (!startReasoning() || !push("response.reasoning_summary_text.delta", {
+            totalReasoningText += event.text;
+            if (!push("response.reasoning_summary_text.delta", {
               type: "response.reasoning_summary_text.delta",
               item_id: reasoningId,
               output_index: reasoningIndex,
@@ -520,6 +539,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
           }
           if (event.type === "tool") {
             sendCreated();
+            closeReasoning();
             const calls = Array.isArray(event.calls) ? event.calls : [];
             for (let index = 0; index < calls.length; index += 1) {
               const call = calls[index];
@@ -585,7 +605,6 @@ export function encodeResponsesStream(events, meta, usage, onCancel, onFinish) {
 }
 
 export function encodeResponsesToolStream(meta, calls, usage) {
-  const encoder = new TextEncoder;
   let seq = 0;
   const chunks = [];
   const push = (event, data) => {
@@ -650,7 +669,7 @@ export function encodeResponsesToolStream(meta, calls, usage) {
   });
   const stream = new ReadableStream({
     start(controller) {
-      controller.enqueue(encoder.encode(chunks.join("")));
+      controller.enqueue(UTF8_ENCODER.encode(chunks.join("")));
       controller.close();
     },
   });

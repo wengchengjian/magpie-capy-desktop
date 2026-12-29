@@ -1,8 +1,7 @@
 import { parseToolCalls } from "./tools.mjs";
 export const SNIFF_LIMIT_BYTES = 64 * 1024;
-const utf8 = new TextEncoder;
 function byteLength(text) {
-  return utf8.encode(text).length;
+  return Buffer.byteLength(text, "utf8");
 }
 
 class ObjectScanner {
@@ -321,163 +320,203 @@ function isToolCallsEnvelope(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.tool_calls));
 }
 
-export async function* sanitizeMessageUserStream(events) {
-  const iterator = events[Symbol.asyncIterator]();
+function createEnvelopeFilter({ onEnvelope, onText, maxBytes = SNIFF_LIMIT_BYTES }) {
   let pending = "";
   let buffering = false;
+  let scanPos = 0;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  const resetScanner = () => {
+    buffering = false;
+    scanPos = 0;
+    depth = 0;
+    inString = false;
+    escaped = false;
+  };
+  const scanForEnd = () => {
+    for (let i = scanPos; i < pending.length; i += 1) {
+      const ch = pending[i];
+      if (inString) {
+        if (escaped)
+          escaped = false;
+        else if (ch === "\\")
+          escaped = true;
+        else if (ch === '"')
+          inString = false;
+        continue;
+      }
+      if (ch === '"')
+        inString = true;
+      else if (ch === "{")
+        depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0)
+          return i + 1;
+      }
+    }
+    scanPos = pending.length;
+    return -1;
+  };
+  return {
+    get pending() {
+      return pending;
+    },
+    append(text) {
+      if (text)
+        pending += text;
+    },
+    *process(flushAll) {
+      for (;; ) {
+        if (!pending)
+          return;
+        if (buffering) {
+          const end = scanForEnd();
+          if (end < 0) {
+            if (!flushAll && byteLength(pending) <= maxBytes)
+              return;
+            const text = pending;
+            pending = "";
+            resetScanner();
+            yield* onText(text);
+            return;
+          }
+          const objectText = pending.slice(0, end);
+          pending = pending.slice(end);
+          resetScanner();
+          yield* onEnvelope(objectText);
+          continue;
+        }
+        const match = ENVELOPE_START.exec(pending);
+        if (match) {
+          if (match.index > 0)
+            yield* onText(pending.slice(0, match.index));
+          pending = pending.slice(match.index);
+          resetScanner();
+          buffering = true;
+          continue;
+        }
+        if (!flushAll) {
+          const hold = partialEnvelopeStart(pending);
+          if (hold > 0) {
+            const text = pending.slice(0, hold);
+            pending = pending.slice(hold);
+            yield* onText(text);
+            return;
+          }
+          if (hold === 0)
+            return;
+        }
+        const text = pending;
+        pending = "";
+        yield* onText(text);
+        return;
+      }
+    }
+  };
+}
+
+export function stripToolCallsEnvelopes(text) {
+  let pending = String(text ?? "");
+  let output = "";
+  for (;; ) {
+    if (!pending)
+      break;
+    const match = ENVELOPE_START.exec(pending);
+    if (!match) {
+      output += pending;
+      break;
+    }
+    if (match.index > 0)
+      output += pending.slice(0, match.index);
+    pending = pending.slice(match.index);
+    const end = objectEnd(pending);
+    if (end < 0) {
+      output += pending;
+      break;
+    }
+    const objectText = pending.slice(0, end);
+    pending = pending.slice(end);
+    if (!isToolCallsEnvelope(tryJson(objectText)))
+      output += objectText;
+  }
+  return output;
+}
+
+export async function* sanitizeMessageUserStream(events, options = {}) {
+  const iterator = events[Symbol.asyncIterator]();
+  const maxBytes = Math.max(1024, Number(options.maxEnvelopeBytes) || SNIFF_LIMIT_BYTES);
   let emittedText = "";
   let messageUserSeen = false;
-  let reasoningPending = "";
-  let reasoningBuffering = false;
-  const processReasoning = function* (flushAll) {
-    for (;; ) {
-      if (!reasoningPending)
-        return;
-      if (reasoningBuffering) {
-        const end = objectEnd(reasoningPending);
-        if (end < 0) {
-          if (!flushAll)
-            return;
-          yield { type: "reasoning", text: reasoningPending };
-          reasoningPending = "";
-          reasoningBuffering = false;
-          return;
-        }
-        const objectText = reasoningPending.slice(0, end);
-        reasoningPending = reasoningPending.slice(end);
-        reasoningBuffering = false;
-        if (!isToolCallsEnvelope(tryJson(objectText)))
-          yield { type: "reasoning", text: objectText };
-        continue;
-      }
-      const match = ENVELOPE_START.exec(reasoningPending);
-      if (match) {
-        if (match.index > 0)
-          yield { type: "reasoning", text: reasoningPending.slice(0, match.index) };
-        reasoningPending = reasoningPending.slice(match.index);
-        reasoningBuffering = true;
-        continue;
-      }
-      const hold = partialEnvelopeStart(reasoningPending);
-      if (hold > 0) {
-        yield { type: "reasoning", text: reasoningPending.slice(0, hold) };
-        reasoningPending = reasoningPending.slice(hold);
-        return;
-      }
-      if (hold === 0) {
-        if (!flushAll)
-          return;
-        yield { type: "reasoning", text: reasoningPending };
-        reasoningPending = "";
-        return;
-      }
-      yield { type: "reasoning", text: reasoningPending };
-      reasoningPending = "";
-      return;
-    }
-  };
-  const processPending = function* (flushAll) {
-    for (;; ) {
-      if (!pending)
-        return;
-      if (buffering) {
-        const end = objectEnd(pending);
-        if (end < 0) {
-          if (!flushAll)
-            return;
-          emittedText += pending;
-          yield { type: "delta", text: pending };
-          pending = "";
-          buffering = false;
-          return;
-        }
-        const objectText = pending.slice(0, end);
-        pending = pending.slice(end);
-        buffering = false;
-        const extracted = messageUserText(tryJson(objectText));
-        if (extracted !== null) {
-          if (!messageUserSeen && extracted) {
-            messageUserSeen = true;
-            const suffix = finalSuffix(emittedText, extracted);
-            if (suffix) {
-              emittedText += suffix;
-              yield { type: "delta", text: suffix };
-            }
+  const reasoningFilter = createEnvelopeFilter({
+    maxBytes,
+    *onText(text) {
+      yield { type: "reasoning", text };
+    },
+    *onEnvelope(objectText) {
+      if (!isToolCallsEnvelope(tryJson(objectText)))
+        yield { type: "reasoning", text: objectText };
+    },
+  });
+  const textFilter = createEnvelopeFilter({
+    maxBytes,
+    *onText(text) {
+      emittedText += text;
+      yield { type: "delta", text };
+    },
+    *onEnvelope(objectText) {
+      const extracted = messageUserText(tryJson(objectText));
+      if (extracted !== null) {
+        if (!messageUserSeen && extracted) {
+          messageUserSeen = true;
+          const suffix = finalSuffix(emittedText, extracted);
+          if (suffix) {
+            emittedText += suffix;
+            yield { type: "delta", text: suffix };
           }
-        } else {
-          emittedText += objectText;
-          yield { type: "delta", text: objectText };
         }
-        continue;
+      } else {
+        emittedText += objectText;
+        yield { type: "delta", text: objectText };
       }
-      const match = ENVELOPE_START.exec(pending);
-      if (match) {
-        if (match.index > 0) {
-          const text = pending.slice(0, match.index);
-          emittedText += text;
-          yield { type: "delta", text };
-        }
-        pending = pending.slice(match.index);
-        buffering = true;
-        continue;
-      }
-      const hold = partialEnvelopeStart(pending);
-      if (hold > 0) {
-        const text = pending.slice(0, hold);
-        emittedText += text;
-        yield { type: "delta", text };
-        pending = pending.slice(hold);
-        return;
-      }
-      if (hold === 0) {
-        if (!flushAll)
-          return;
-        emittedText += pending;
-        yield { type: "delta", text: pending };
-        pending = "";
-        return;
-      }
-      emittedText += pending;
-      yield { type: "delta", text: pending };
-      pending = "";
-      return;
-    }
-  };
+    },
+  });
   try {
     for (;; ) {
       const step = await iterator.next();
       if (step.done) {
-        yield* processReasoning(true);
-        yield* processPending(true);
+        yield* reasoningFilter.process(true);
+        yield* textFilter.process(true);
         return;
       }
       const event = step.value;
       if (event.type === "reasoning") {
-        reasoningPending += event.text;
-        yield* processReasoning(false);
+        reasoningFilter.append(event.text);
+        yield* reasoningFilter.process(false);
         continue;
       }
-      yield* processReasoning(true);
+      yield* reasoningFilter.process(true);
       if (event.type === "delta" && event.fallback === true) {
-        yield* processPending(true);
+        yield* textFilter.process(true);
         yield event;
         continue;
       }
       if (event.type === "delta") {
-        pending += event.text;
-        yield* processPending(false);
+        textFilter.append(event.text);
+        yield* textFilter.process(false);
         continue;
       }
       if (event.type === "final") {
-        const suffix = finalSuffix(emittedText + pending, event.text);
+        const suffix = finalSuffix(emittedText + textFilter.pending, event.text);
         if (suffix) {
-          pending += suffix;
-          yield* processPending(false);
+          textFilter.append(suffix);
+          yield* textFilter.process(false);
         }
         continue;
       }
       if (event.type === "done" || event.type === "error" || event.type === "failed" || event.type === "tool") {
-        yield* processPending(true);
+        yield* textFilter.process(true);
         yield event;
         continue;
       }

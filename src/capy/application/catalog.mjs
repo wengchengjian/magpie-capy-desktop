@@ -2,9 +2,11 @@ import { accountKey } from "../domain/account.mjs";
 import { describeModel } from "../domain/model.mjs";
 import { CapyError, isAuthError } from "../domain/errors.mjs";
 import { keyHash } from "./key-hash.mjs";
+import { SharedInflight } from "./shared-inflight.mjs";
 const DEFAULT_TTL_MS = 10 * 60000;
 const DEGRADED_TTL_MS = 15_000;
 const DESKTOP_RETRY_DELAY_MS = 400;
+const MAX_DESKTOP_CACHE_ENTRIES = 128;
 
 function sleep(ms, signal) {
   if (ms <= 0)
@@ -29,8 +31,21 @@ function sleep(ms, signal) {
 export class CatalogUseCase {
   options;
   lastDesktopByKey = new Map;
+  inflight = new SharedInflight();
   constructor(options) {
     this.options = options;
+  }
+  rememberDesktop(cacheKey, snapshot) {
+    if (!cacheKey)
+      return;
+    this.lastDesktopByKey.delete(cacheKey);
+    while (this.lastDesktopByKey.size >= MAX_DESKTOP_CACHE_ENTRIES) {
+      const oldest = this.lastDesktopByKey.keys().next().value;
+      if (oldest === undefined)
+        break;
+      this.lastDesktopByKey.delete(oldest);
+    }
+    this.lastDesktopByKey.set(cacheKey, snapshot);
   }
   async load(apiKey, signal, session, options = {}) {
     const scope = session?.orgId ? `${accountKey(session)}:${session.orgId}` : "";
@@ -41,12 +56,20 @@ export class CatalogUseCase {
       if (hit)
         return hit;
     }
-    const { snapshot, degraded } = await this.loadSnapshot(apiKey, signal, session, cacheKey);
-    const ttlMs = degraded
-      ? this.options.degradedCacheTtlMs ?? DEGRADED_TTL_MS
-      : this.options.cacheTtlMs ?? DEFAULT_TTL_MS;
-    this.options.cache?.set(cacheKey, snapshot, ttlMs);
-    return snapshot;
+    const flightKey = forceRefresh ? `${cacheKey}:force` : cacheKey;
+    return await this.inflight.run(flightKey, async (sharedSignal) => {
+      if (!forceRefresh) {
+        const hit = this.options.cache?.get(cacheKey);
+        if (hit)
+          return hit;
+      }
+      const { snapshot, degraded } = await this.loadSnapshot(apiKey, sharedSignal, session, cacheKey);
+      const ttlMs = degraded
+        ? this.options.degradedCacheTtlMs ?? DEGRADED_TTL_MS
+        : this.options.cacheTtlMs ?? DEFAULT_TTL_MS;
+      this.options.cache?.set(cacheKey, snapshot, ttlMs);
+      return snapshot;
+    }, signal);
   }
   async loadDesktopItems(session, signal) {
     if (!session?.clerk || !session?.orgId || typeof this.options.appPort?.listModels !== "function")
@@ -65,8 +88,10 @@ export class CatalogUseCase {
           return desktop.items;
         return null;
       } catch (error) {
+        if (isAuthError(error))
+          throw error;
         lastError = error;
-        if (isAuthError(error) || signal?.aborted)
+        if (signal?.aborted)
           break;
         if (attempt === 0)
           await sleep(retryDelayMs, signal);
@@ -86,8 +111,7 @@ export class CatalogUseCase {
       const snapshot = {
         models: this.describe(desktopItems)
       };
-      if (cacheKey)
-        this.lastDesktopByKey.set(cacheKey, snapshot);
+      this.rememberDesktop(cacheKey, snapshot);
       return { snapshot, degraded: false };
     }
     if (expectsDesktop && cacheKey && this.lastDesktopByKey.has(cacheKey)) {

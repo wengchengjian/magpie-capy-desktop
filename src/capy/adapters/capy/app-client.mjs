@@ -7,6 +7,16 @@ import { createDesktopVersionProbe, desktopUserAgent } from "./client-version.mj
 import { CAPY_APP, clientHeaders, storeHeaders } from "./endpoints.mjs";
 import { modelContext } from "./static-catalog.mjs";
 
+function isExplicitZeroPrice(value) {
+  if (typeof value === "number")
+    return value === 0;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed !== "" && Number(trimmed) === 0;
+  }
+  return false;
+}
+
 function deviceOs() {
   if (process.platform === "win32")
     return "win32";
@@ -119,8 +129,8 @@ export class CapyAppClient {
       const routeKind = typeof item.route?.kind === "string" ? item.route.kind : "";
       const zeroCapyPricing = Boolean(
         pricing
-        && Number(pricing.input) === 0
-        && Number(pricing.output) === 0
+        && isExplicitZeroPrice(pricing.input)
+        && isExplicitZeroPrice(pricing.output)
         && (!routeKind || routeKind === "capy")
       );
       const ads = item.ads === true;

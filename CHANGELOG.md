@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.23 — 2026-12-29
+
+**修复代码审查发现的多项功能与性能 Bug，补齐 Codex / Claude 使用 Capy DeepSeek `-ads` 模型测试**
+
+- 修复 `open-on-ads` 插件选项在 Magpie 宿主中无法实时生效的问题：改由 `_ctx?.magpie?.option?.(providerId, "open-on-ads")` 在使用点实时读取，抽离 `src/capy/adapters/platform/open-url.mjs` 并为子进程补齐 `error` 监听与首次冷却边界保护。
+- 统一广告校验错误识别并补齐 Public SSE 路径：`PublicSseNormalizer` 与 `ChatUseCase` 公共 SSE 路径现同样将 `ads_required` / `Ads pay for this free model` 转为 `403 upstream_error`、附带独立线程链接并触发 `onAdsRequired`；`CatalogUseCase` 不再吞掉 `isAuthError` 认证过期错误；`CapyAppClient.listModels` 改用显式零价检查避免 `null`/空串误标 `free: true`；`threadState` 透出 HTTP `402`；`ClerkClient` 合并错误映射并保留脱敏上游原因。
+- 修复工具桥与协议层边界：`normalizeName` 改为先拆分驼峰再小写（恢复 `readFile`/`writeFile`/`editFile`/`runCommand`/`applyPatch` 别名匹配），新增 Codex `exec_command` 别名；`parseChatRequest` 与 `parseResponsesRequest` 透传 `parallel_tool_calls`；思考回落清洗 `tool_calls` 信封；`RealtimeClient` 抑制正文输出后（无原生工具调用时）的内部 `message_user` 提醒思考，`encodeResponsesStream` 在正文/工具开始前先关闭 `reasoning` 项。
+- 性能优化：长会话 `finalizeThread` 惰性计算历史前缀哈希；`sanitizeMessageUserStream` 改为增量 O(n) 信封扫描并加 64 KB 上限（同时修复流末丢失尾部 `{`）；`estimateTokens` 改为零分配 `charCodeAt` 循环；`SseParser` 帧边界改为无回溯 O(n) 正则；`CatalogUseCase` 与 `WorkspaceResolver` 增加 `SharedInflight` 并发单飞与 128 条容量上限；`RealtimeClient` 合并 `message_user` 重复字段解析并复用编解码器。
+- 新增离线集成测试 `tests/capy-codex-claude-ads.test.mjs`（5 条）、回归测试 `tests/capy-review-fixes.test.mjs`（11 条）及本机实测脚本 `scripts/smoke-codex-claude-ads.mjs`，并同步更新 `docs/internals.md`。
+
 ## 0.3.22 — 2026-12-28
 
 **清洗混入思考内容的 `tool_calls` JSON 信封、放宽长会话请求体上限、优化免费广告模型报错体验并加固桌面端模型目录加载**

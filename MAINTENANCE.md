@@ -8,24 +8,30 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.22` |
+| 当前版本 | `0.3.23` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.14.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
 
-## 二、当前状态（2026-12-28）
+## 二、当前状态（2026-12-29）
 
 ```text
-功能分支    fix/sanitize-reasoning-tool-envelopes
-版本        0.3.22
+功能分支    fix/review-bugs-and-perf
+版本        0.3.23
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.14.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 32 个（另有 `src/capy/**` 52 个协议实现） |
-| `tests/` | 44 个 / 635 条（`node --test` 全过） |
+| `src/` 模块 | 32 个（另有 `src/capy/**` 53 个协议实现） |
+| `tests/` | 46 个 / 651 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
+
+0.3.23 本地验证
+
+- 651 项测试通过（较 0.3.22 新增 16 条：5 条 Codex/Claude DeepSeek `-ads` 离线集成测试 + 11 条审查修复回归测试），覆盖 `open-on-ads` 实时开关与 `spawn` 异步错误、Public SSE 广告校验 403、`CatalogUseCase` 认证透出与并发单飞、`listModels` 严格零价判断、`threadState` HTTP 402、驼峰工具名归一化、`parallel_tool_calls` 透传、O(n) 增量信封扫描与尾部 `{` 保留、正文后内部 `message_user` 思考抑制、Responses `reasoning` 项关闭顺序、`estimateTokens` / `SseParser` / `WorkspaceResolver` 优化。
+- 已运行 `node scripts/smoke-codex-claude-ads.mjs` 实测本地 `codex` 与 `claude` 使用 `capy/deepseek/deepseek-v4.1-flash-ads`（4/4 通过）及 `capy/deepseek/deepseek-v4.1-flash-1214-ads`（工具读取 `package.json` 版本均通过）。
+- 插件检查（45/45）、文档检查、错误码、UA、隐私扫描、评分卡、打包预演与维护台账检查全过。
 
 0.3.22 本地验证
 

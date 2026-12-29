@@ -1,6 +1,8 @@
-import { CapyError, mapUpstream } from "../../domain/errors.mjs";
+import { CapyError, isAdsGateMatch, mapUpstream } from "../../domain/errors.mjs";
 import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "./endpoints.mjs";
 import { UA } from "./client-version.mjs";
+
+const UTF8_DECODER = new TextDecoder();
 
 const JAM_ONLY_TABLES = ["ledger", "machine", "machine_backing", "mobile_session"];
 const CONNECT_TIMEOUT_MS = 5000;
@@ -48,7 +50,7 @@ function mapProviderError(event) {
     mapped = mapUpstream(401, body, message);
   else if (/forbidden/iu.test(code))
     mapped = mapUpstream(403, body, message);
-  else if (/ads[_-]?(?:required|blocked|limit|gate)/iu.test(code) || /ads pay for this free model/iu.test(message))
+  else if (isAdsGateMatch(code, message))
     mapped = new CapyError("upstream_error", message, { status: 403, detail: code || "ads_required" });
   else if (/quota|credit/iu.test(code))
     mapped = mapUpstream(402, body, message);
@@ -65,9 +67,9 @@ function decodeMessage(data) {
   if (typeof data === "string")
     return data;
   if (data instanceof ArrayBuffer)
-    return new TextDecoder().decode(new Uint8Array(data));
+    return UTF8_DECODER.decode(new Uint8Array(data));
   if (ArrayBuffer.isView(data))
-    return new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    return UTF8_DECODER.decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
   return "";
 }
 
@@ -269,6 +271,8 @@ export class RealtimeClient {
     let emittedText = "";
     let finalMessageSeen = false;
     let nativeToolPending = false;
+    let textEmittedWithoutNativeTool = false;
+    let suppressPostTextReasoning = false;
     let reasoningEmittedInTurn = false;
     let needsReasoningSeparator = false;
     const messageInputs = new Map();
@@ -469,6 +473,9 @@ export class RealtimeClient {
         return;
       emittedText += text;
       emitted = true;
+      if (!nativeToolPending)
+        textEmittedWithoutNativeTool = true;
+      suppressPostTextReasoning = false;
       this.clearUnavailable(accountKey);
       push({ type: "delta", text });
     };
@@ -495,7 +502,7 @@ export class RealtimeClient {
       push({ type: "delta", text });
     };
     const emitReasoning = (text) => {
-      if (!text || finalMessageSeen)
+      if (!text || finalMessageSeen || suppressPostTextReasoning)
         return;
       this.clearUnavailable(accountKey);
       const out = needsReasoningSeparator && !text.startsWith("\n") ? `\n\n${text}` : text;
@@ -528,8 +535,11 @@ export class RealtimeClient {
             messageInputs.set(String(event.id ?? ""), "");
             return;
           }
-          if (typeof event.name === "string" && event.name)
+          if (typeof event.name === "string" && event.name) {
             nativeToolPending = true;
+            textEmittedWithoutNativeTool = false;
+            suppressPostTextReasoning = false;
+          }
           return;
         }
         if (event.type === "tool-input-delta" && (event.name === "message_user" || messageInputs.has(String(event.id ?? "")))) {
@@ -537,11 +547,9 @@ export class RealtimeClient {
           const id = String(event.id ?? "");
           const next = `${messageInputs.get(id) ?? ""}${typeof event.text === "string" ? event.text : ""}`;
           messageInputs.set(id, next);
-          if (partialStringField(next, "state") === "final") {
-            const text = partialStringField(next, "text");
-            if (typeof text === "string" && text)
-              emitFinalText(text);
-          }
+          const fields = partialStringFields(next);
+          if (fields.state === "final" && typeof fields.text === "string" && fields.text)
+            emitFinalText(fields.text);
           return;
         }
         if (event.type === "tool-input-delta") {
@@ -562,6 +570,8 @@ export class RealtimeClient {
           const name = typeof event.name === "string" ? event.name : "";
           if (name) {
             nativeToolPending = true;
+            textEmittedWithoutNativeTool = false;
+            suppressPostTextReasoning = false;
             push({ type: "native_tool", name, input: event.input });
           }
           return;
@@ -611,9 +621,13 @@ export class RealtimeClient {
       }
       if (type === "turn-start" || type === "run-start" || type === "compaction-start") {
         resetIdleTimer();
-        if (type === "turn-start" && reasoningEmittedInTurn) {
-          needsReasoningSeparator = true;
-          reasoningEmittedInTurn = false;
+        if (type === "turn-start") {
+          if (textEmittedWithoutNativeTool)
+            suppressPostTextReasoning = true;
+          if (reasoningEmittedInTurn) {
+            needsReasoningSeparator = true;
+            reasoningEmittedInTurn = false;
+          }
         }
         if (type !== "compaction-start")
           nativeToolPending = false;

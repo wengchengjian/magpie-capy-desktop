@@ -16,7 +16,7 @@ const KIND_OF = {
 };
 
 const ALIASES = {
-  run: ["execute_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "exec", "command", "execute", "run"],
+  run: ["exec_command", "execute_command", "run_command", "run_shell_command", "run_terminal_cmd", "shell_exec", "execute_bash", "terminal", "shell", "bash", "exec", "command", "execute", "run"],
   read: ["read_file", "file_read", "view_file", "read_text_file", "open_file", "cat", "read", "view"],
   write: ["write_file", "file_write", "create_file", "write_to_file", "save_file", "write_file_content", "write"],
   edit: ["edit_file", "replace_in_file", "str_replace_editor", "str_replace", "edit", "modify_file"],
@@ -48,8 +48,8 @@ const REQUIRED_NONEMPTY = /(path|file|command|cmd|old|patch|query|name)/iu;
 
 function normalizeName(value) {
   return String(value ?? "")
-    .toLowerCase()
     .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+    .toLowerCase()
     .replace(/[^a-z0-9]+/gu, "_")
     .replace(/^_+|_+$/gu, "");
 }

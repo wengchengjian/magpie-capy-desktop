@@ -1,5 +1,6 @@
 import { CapyError, retryAfterSeconds, toOpenAiError } from "../domain/errors.mjs";
 import { createStreamLifecycle } from "./stream-lifecycle.mjs";
+const UTF8_ENCODER = new TextEncoder();
 export function parseChatRequest(body) {
   if (!isRecord(body))
     throw invalid("请求体必须是 JSON 对象");
@@ -37,6 +38,7 @@ export function parseChatRequest(body) {
     ...reasoningEffort ? { reasoningEffort } : {},
     ...Array.isArray(body.tools) ? { tools: body.tools.map(parseTool) } : {},
     ...body.tool_choice === undefined ? {} : { toolChoice: body.tool_choice },
+    ...typeof body.parallel_tool_calls === "boolean" ? { parallelToolCalls: body.parallel_tool_calls } : {},
     ...conversationId ? { conversationId } : {}
   };
 }
@@ -266,7 +268,6 @@ export function encodeModelList(models, provider) {
   }), { status: 200, headers: { "content-type": "application/json; charset=utf-8" } });
 }
 export function encodeChatStream(events, meta, usage, onCancel, onFinish) {
-  const encoder = new TextEncoder;
   const iterator = events[Symbol.asyncIterator]();
   const lifecycle = createStreamLifecycle(iterator, onCancel, onFinish);
   let roleSent = false;
@@ -277,7 +278,7 @@ export function encodeChatStream(events, meta, usage, onCancel, onFinish) {
     async pull(controller) {
       if (lifecycle.closed)
         return;
-      const push = (chunk) => lifecycle.enqueue(controller, encoder.encode(chunk));
+      const push = (chunk) => lifecycle.enqueue(controller, UTF8_ENCODER.encode(chunk));
       const sendRole = () => {
         if (roleSent)
           return true;
