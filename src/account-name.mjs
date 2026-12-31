@@ -34,7 +34,7 @@ export function maskPhone(raw) {
   // 已经是 `138****8000` 这种形状：不能再按数字串处理（去掉 * 后只剩 7 位）。
   // 允许带国家码/空格前缀（厂商的 maskedMobile 常给 `+86 138****8000`）。
   const compact = text.replace(/\s+/g, "")
-  const stripped = compact.replace(/^(?:\+?86|0086)/, "")
+  const stripped = compact.replace(/^(?:\+?86|0086)-?/, "")
   if (/^\d{3}\*{4}\d{4}$/.test(stripped)) return stripped
 
   let digits = text.replace(/\D/g, "")

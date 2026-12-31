@@ -18,6 +18,10 @@ test("maskPhone：0086- / +86 / 裸号 / 已打码，一律 3+4", () => {
   // 厂商已经打过码的值：不能被二次破坏
   assert.equal(maskPhone("138****8000"), "138****8000")
   assert.equal(maskPhone("138****8000"), "138****8000")
+  // 已打码的值带国家码（含连字符写法）：仍要剥掉前缀，不能返回空串
+  assert.equal(maskPhone("+86 138****8000"), "138****8000")
+  assert.equal(maskPhone("0086-138****8000"), "138****8000")
+  assert.equal(maskPhone("+86-138****8000"), "138****8000")
   // 不是号码形状 → 空串，让调用方回退，而不是显示半截
   assert.equal(maskPhone(""), "")
   assert.equal(maskPhone(undefined), "")
