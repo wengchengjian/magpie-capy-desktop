@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { ACCOUNT_SUSPENDED_TAG, CapyError, isAccountSuspended, mapUpstream } from "../../domain/errors.mjs";
 import { MAX_429_RETRIES, requestJson } from "../platform/http.mjs";
 import { ClerkClient } from "./clerk-client.mjs";
-import { createDesktopVersionProbe, desktopUserAgent } from "./client-version.mjs";
+import { createDesktopVersionProbe, desktopUserAgent, DEVICE_ARCH, DEVICE_OS } from "./client-version.mjs";
 import { CAPY_APP, clientHeaders, storeHeaders } from "./endpoints.mjs";
 import { modelContext } from "./static-catalog.mjs";
 
@@ -15,18 +15,6 @@ function isExplicitZeroPrice(value) {
     return trimmed !== "" && Number(trimmed) === 0;
   }
   return false;
-}
-
-function deviceOs() {
-  if (process.platform === "win32")
-    return "win32";
-  if (process.platform === "darwin")
-    return "darwin";
-  return "linux";
-}
-
-function deviceArch() {
-  return process.arch === "arm64" ? "arm64" : "x86_64";
 }
 
 export class CapyAppClient {
@@ -236,8 +224,8 @@ export class CapyAppClient {
       method: "POST",
       body: JSON.stringify({
         hostname: input.hostname || os.hostname(),
-        os: input.os || deviceOs(),
-        arch: input.arch || deviceArch()
+        os: input.os || DEVICE_OS,
+        arch: input.arch || DEVICE_ARCH
       }),
       ...signal ? { signal } : {}
     }, {}, undefined, clientId);

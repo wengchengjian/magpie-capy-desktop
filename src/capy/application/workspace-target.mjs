@@ -1,6 +1,6 @@
 import os from "node:os";
 import { accountKey } from "../domain/account.mjs";
-import { detectGitRepo, matchProject, matchWorkspaceRoot } from "../domain/workspace.mjs";
+import { detectGitRepo, isLocalWorkspaceRoot, matchProject, matchWorkspaceRoot, normalizePathForMatch } from "../domain/workspace.mjs";
 import { SharedInflight } from "./shared-inflight.mjs";
 
 const CACHE_TTL_MS = 60_000;
@@ -75,14 +75,11 @@ export class WorkspaceResolver {
     const matched = matchWorkspaceRoot(workDir, candidates);
     if (!matched)
       return undefined;
-    const repos = matched.repos.length > 0 ? matched.repos : [detectGitRepo(matched.root)].filter(Boolean);
-    const project = matchProject(projects, repos, matched.root);
-    if (!project)
-      return undefined;
+    const rootKey = normalizePathForMatch(matched.root);
     const headlessId = options.headlessDeviceId ?? "";
     const localHost = os.hostname().toLowerCase().split(".")[0];
     const preferred = candidates
-      .filter((candidate) => candidate.root === matched.root)
+      .filter((candidate) => normalizePathForMatch(candidate.root) === rootKey)
       .sort((a, b) => {
         const aLocal = a.name.toLowerCase().split(".")[0] === localHost;
         const bLocal = b.name.toLowerCase().split(".")[0] === localHost;
@@ -96,10 +93,16 @@ export class WorkspaceResolver {
           return a.connected ? -1 : 1;
         return 0;
       })[0];
+    if (!preferred.connected && !isLocalWorkspaceRoot(preferred.root))
+      return undefined;
+    const repos = preferred.repos.length > 0 ? preferred.repos : [detectGitRepo(preferred.root)].filter(Boolean);
+    const project = matchProject(projects, repos, preferred.root);
+    if (!project)
+      return undefined;
     return {
       projectId: project.id,
-      deviceId: preferred?.connected ? preferred.deviceId : undefined,
-      workspace: { kind: "linked", root: matched.root },
+      deviceId: preferred.connected ? preferred.deviceId : undefined,
+      workspace: { kind: "linked", root: preferred.root },
     };
   }
   clear() {

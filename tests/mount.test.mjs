@@ -82,7 +82,10 @@ test("九项钩子齐全", async () => {
   assert.equal(typeof plugin.auth.loader, "function")
   assert.equal(typeof plugin.auth.usage, "function")
   assert.equal(typeof plugin.auth.checkin, "function")
-  assert.ok(Array.isArray(plugin.auth.methods) && plugin.auth.methods.length === 3)
+  const labels = plugin.auth.methods.map(method => method.label.split("（")[0])
+  assert.deepEqual(labels, process.platform === "win32"
+    ? ["从本机 Capy 客户端导入", "浏览器登录", "粘贴 Cookie 登录"]
+    : ["浏览器登录", "粘贴 Cookie 登录"])
   for (const method of plugin.auth.methods) {
     assert.equal(typeof method.authorize, "function")
     assert.equal(method.authorize.constructor.name, "AsyncFunction")
@@ -141,7 +144,7 @@ test("loader() 给 baseURL / apiKey / fetch；未登录返回空对象", async (
 })
 
 test("loader.fetch：无效登录态返回 401；不支持的端点返回 501；非法 JSON 返回 400", async () => {
-  const plugin = await CapyAuthPlugin({ client: {} })
+  const plugin = await CapyAuthPlugin({ client: {} }, { prewarmDevice: false })
   const invalid = await plugin.auth.loader(async () => ({ type: "oauth", access: "x" }), { id: "capy" })
   const unauthorized = await invalid.fetch("https://api.capy.ai/api/v1/models", { method: "GET" })
   assert.equal(unauthorized.status, 401)

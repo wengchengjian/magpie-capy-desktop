@@ -497,7 +497,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
         },
       ],
       methods: [
-        {
+        ...(process.platform === "win32" ? [{
           type: "oauth",
           label: "从本机 Capy 客户端导入（只登录，不需要运行桌面端）",
           async authorize() {
@@ -517,7 +517,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               },
             }
           },
-        },
+        }] : []),
         {
           type: "oauth",
           label: "浏览器登录（Google / GitHub / Passkey / 邮箱）",

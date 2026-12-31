@@ -3,13 +3,14 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readJson, removeJson, writeJson } from "../../../store.mjs";
 import { accountKey } from "../../domain/account.mjs";
 import { CapyError, accountSuspendedError, isAccountSuspended } from "../../domain/errors.mjs";
 import { SharedInflight } from "../../application/shared-inflight.mjs";
-import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
+import { detectGitRepo, isLocalWorkspaceRoot, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
-import { desktopUserAgent, FALLBACK_DESKTOP_VERSION } from "./client-version.mjs";
+import { desktopUserAgent, DEVICE_ARCH, DEVICE_OS, FALLBACK_DESKTOP_VERSION } from "./client-version.mjs";
 import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
@@ -30,16 +31,6 @@ const MAX_AUTO_RECONNECT_ATTEMPTS = 3;
 const SUSPENDED_BACKOFF_MS = 60000;
 export function newInstallId() {
   return `inst_${randomUUID().replaceAll("-", "")}`;
-}
-function deviceOs() {
-  if (process.platform === "win32")
-    return "win32";
-  if (process.platform === "darwin")
-    return "darwin";
-  return "linux";
-}
-function deviceArch() {
-  return process.arch === "arm64" ? "arm64" : "x86_64";
 }
 const HARDWARE_INVALID = new Set([
   "",
@@ -267,110 +258,97 @@ function linkedWorkspaces(workspace) {
     };
   });
 }
-export function stateDir() {
-  const override = String(process.env.MAGPIE_CAPY_STATE_DIR ?? "").trim();
+export function stateDir({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const override = String(env.MAGPIE_CAPY_STATE_DIR ?? "").trim();
   if (override)
-    return path.resolve(override);
-  if (process.platform === "win32") {
-    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "magpie-capy-desktop");
+    return paths.resolve(override);
+  let base;
+  if (platform === "win32") {
+    base = paths.isAbsolute(env.LOCALAPPDATA || "") ? env.LOCALAPPDATA : paths.join(home, "AppData", "Local");
+  } else if (platform === "darwin") {
+    base = paths.join(home, "Library", "Application Support");
+  } else {
+    base = paths.isAbsolute(env.XDG_STATE_HOME || "") ? env.XDG_STATE_HOME : paths.join(home, ".local", "state");
   }
-  if (process.platform === "darwin") {
-    return path.join(os.homedir(), "Library", "Application Support", "magpie-capy-desktop");
+  return paths.join(base, "magpie-capy-desktop");
+}
+
+function deviceKeyring() {
+  if (process.platform === "win32")
+    return undefined;
+  // 无桌面会话的 Linux 服务器通常没有 Secret Service。
+  if (process.platform === "linux" && !process.env.DBUS_SESSION_BUS_ADDRESS) {
+    const runtime = process.env.XDG_RUNTIME_DIR;
+    if (!runtime || !fs.existsSync(path.join(runtime, "bus")))
+      return undefined;
   }
-  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "magpie-capy-desktop");
+  return globalThis.Bun?.secrets;
 }
 
 export class FileSecretStore {
-  baseDir;
-  onWarn;
-  prepared = false;
-  warnedPlaintext = false;
-  constructor(baseDir = stateDir(), options = {}) {
-    this.baseDir = baseDir;
-    this.onWarn = options.onWarn;
+  constructor(baseDir = stateDir(), { onWarn, secrets = deviceKeyring() } = {}) {
+    this.baseDir = path.resolve(baseDir);
+    this.onWarn = onWarn;
+    this.secrets = secrets;
+    this.warnedPlaintext = false;
+  }
+  async keyring(method, account, value) {
+    const name = sha256OfText(this.baseDir + "\0" + account);
+    try {
+      return await this.secrets[method]({ service: "magpie-capy-desktop", name, ...value !== undefined ? { value } : {} });
+    } catch {
+      // 锁定与条目不存在必须区分，避免重新配对或把令牌改写成明文。
+      throw new CapyError("upstream_unavailable", "无法访问 Capy 设备密钥库，请解锁 macOS 钥匙串或检查 Linux Secret Service 后重试");
+    }
   }
   async load(account) {
+    const stored = this.secrets ? await this.keyring("get", account) : undefined;
     try {
-      const doc = JSON.parse(fs.readFileSync(this.fileOf(account), "utf8"));
-      if (doc.version !== STATE_VERSION)
+      const doc = this.secrets ? JSON.parse(stored) : readJson(this.fileOf(account));
+      if (doc?.version !== STATE_VERSION)
         return null;
       const orgId = String(doc.orgId ?? "");
       const deviceId = String(doc.deviceId ?? "");
       const name = String(doc.name ?? HEADLESS_NAME);
       const installId = typeof doc.installId === "string" ? doc.installId.trim() : "";
-      const token = typeof doc.token === "string" ? doc.token : typeof doc.tokenCiphertext === "string" ? (await dpapiUnprotect(Buffer.from(doc.tokenCiphertext, "base64"))).toString("utf8") : "";
-      if (!orgId || !deviceId || !token.startsWith("capyd_"))
+      const token = this.secrets || process.platform !== "win32"
+        ? doc.token
+        : (await dpapiUnprotect(Buffer.from(doc.tokenCiphertext, "base64"))).toString("utf8");
+      if (!orgId || !deviceId || typeof token !== "string" || !token.startsWith("capyd_"))
         return null;
       return { orgId, deviceId, name, token, ...installId ? { installId } : {} };
     } catch {
       return null;
     }
   }
-  async save(account, credential) {
-    this.prepare();
+  async save(account, { orgId, deviceId, name, installId, token }) {
+    const doc = { version: STATE_VERSION, orgId, deviceId, name, installId };
+    if (this.secrets) {
+      // 配对信息与令牌一次替换，避免文件和密钥库分两步写入时串号。
+      await this.keyring("set", account, JSON.stringify({ ...doc, token }));
+      return;
+    }
     const file = this.fileOf(account);
-    const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-    const secret = process.platform === "win32" ? { tokenCiphertext: await dpapiProtect(credential.token) } : { token: credential.token };
-    fs.writeFileSync(tmp, JSON.stringify({
-      version: STATE_VERSION,
-      orgId: credential.orgId,
-      deviceId: credential.deviceId,
-      name: credential.name,
-      ...credential.installId ? { installId: credential.installId } : {},
-      ...secret
-    }, null, 2), { mode: 384 });
-    if (process.platform !== "win32") {
-      try {
-        fs.chmodSync(tmp, 384);
-      } catch {}
+    if (process.platform === "win32") {
+      doc.tokenCiphertext = await dpapiProtect(token);
+    } else {
+      fs.mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(this.baseDir, 0o700);
+      doc.token = token;
     }
-    fs.renameSync(tmp, file);
-    if (process.platform !== "win32") {
-      try {
-        fs.chmodSync(file, 384);
-      } catch {}
+    if (!writeJson(file, doc))
+      throw new CapyError("internal_error", "无法保存 Capy 设备状态，请检查状态目录的写入权限");
+    if (process.platform !== "win32" && !this.warnedPlaintext) {
+      this.warnedPlaintext = true;
+      this.onWarn?.("当前运行环境没有系统密钥库，设备令牌以明文保存在状态目录（目录 0700、文件 0600）");
     }
-    this.warnPlaintextOnce(file);
   }
   async clear(account) {
-    try {
-      fs.unlinkSync(this.fileOf(account));
-    } catch {}
-  }
-  prepare() {
-    if (this.prepared)
-      return;
-    this.prepared = true;
-    try {
-      fs.mkdirSync(this.baseDir, { recursive: true, mode: 448 });
-    } catch {}
-    if (process.platform !== "win32") {
-      try {
-        fs.chmodSync(this.baseDir, 448);
-      } catch {}
-    }
-    this.cleanupTemps();
-  }
-  cleanupTemps() {
-    let names;
-    try {
-      names = fs.readdirSync(this.baseDir);
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      if (!name.endsWith(".tmp"))
-        continue;
-      try {
-        fs.unlinkSync(path.join(this.baseDir, name));
-      } catch {}
-    }
-  }
-  warnPlaintextOnce(file) {
-    if (this.warnedPlaintext || process.platform === "win32")
-      return;
-    this.warnedPlaintext = true;
-    this.onWarn?.(`设备 token 以明文保存在 ${file}（非 Windows 没有 DPAPI；目录 0700、文件 0600 已设置）`);
+    if (this.secrets)
+      await this.keyring("delete", account);
+    else
+      removeJson(this.fileOf(account));
   }
   fileOf(account) {
     const safe = account.replace(/[^A-Za-z0-9._-]+/gu, "_").slice(0, 120);
@@ -1130,7 +1108,7 @@ export class HeadlessDevice {
         contractVersion: CONTRACT_VERSION,
         deviceId: this.credential.deviceId,
         hostname: this.credential.name || defaultDeviceName(),
-        os: deviceOs(),
+        os: DEVICE_OS,
         workspaces: this.workspaces,
         worktreeBase: this.worktreeBase,
         clientVersion: `desktop ${version}`,
@@ -1530,19 +1508,12 @@ export class HeadlessDeviceRuntime {
     const existing = this.devices.get(accountKey(session));
     if (existing?.info.id)
       return existing.info.id;
-    try {
-      const credential = await this.store.load(accountKey(session));
-      return credential?.deviceId ?? "";
-    } catch {
-      return "";
-    }
+    const credential = await this.store.load(accountKey(session));
+    return credential?.deviceId ?? "";
   }
   async owns(session, deviceId) {
     if (!deviceId)
       return false;
-    const existing = this.devices.get(accountKey(session));
-    if (existing?.info.id === deviceId)
-      return true;
     return (await this.storedId(session)) === deviceId;
   }
   bindWorkspace(session, jamId, root) {
@@ -1573,7 +1544,7 @@ export class HeadlessDeviceRuntime {
         const devices = await this.app.listDeviceWorkspaces(jwt, session.orgId, signal, session.clientId);
         for (const device of devices) {
           for (const workspace of device.workspaces ?? []) {
-            if (fs.existsSync(workspace.root))
+            if (isLocalWorkspaceRoot(workspace.root) && fs.existsSync(workspace.root))
               add(workspace.root, workspace.repos);
           }
         }
@@ -1762,8 +1733,8 @@ export class HeadlessDeviceRuntime {
   async pair(session, jwt, signal, existingInstallId = "") {
     const start = await this.app.startDeviceCode(jwt, {
       hostname: this.deviceName,
-      os: deviceOs(),
-      arch: deviceArch()
+      os: DEVICE_OS,
+      arch: DEVICE_ARCH
     }, signal, session.clientId);
     try {
       await this.app.approveDeviceCode(jwt, session.orgId, start.userCode, this.deviceName, signal, session.clientId);

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { desktopSecChUa, desktopUserAgent, FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
+import { desktopSecChUa, SEC_CH_UA_PLATFORM, UA } from "./client-version.mjs";
 
 export const CAPY_ORIGIN = "https://capy.ai";
 export const CAPY_SIGN_IN_URL = "https://capy.ai/sign-in";
@@ -40,7 +40,7 @@ function traceparent() {
   return `00-${randomUUID().replaceAll("-", "")}-${randomUUID().replaceAll("-", "").slice(0, 16)}-01`;
 }
 
-function appHeaders(jwt, extra = {}, userAgent = desktopUserAgent(FALLBACK_DESKTOP_VERSION)) {
+function appHeaders(jwt, extra = {}, userAgent = UA) {
   return {
     authorization: `Bearer ${jwt}`,
     accept: "*/*",
@@ -49,7 +49,7 @@ function appHeaders(jwt, extra = {}, userAgent = desktopUserAgent(FALLBACK_DESKT
     priority: "u=1, i",
     "sec-ch-ua": desktopSecChUa(),
     "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
+    "sec-ch-ua-platform": SEC_CH_UA_PLATFORM,
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
     "sec-fetch-site": "cross-site",
@@ -62,7 +62,7 @@ function appHeaders(jwt, extra = {}, userAgent = desktopUserAgent(FALLBACK_DESKT
   };
 }
 
-export function clientHeaders(jwt, clientId, extra = {}, userAgent = desktopUserAgent(FALLBACK_DESKTOP_VERSION)) {
+export function clientHeaders(jwt, clientId, extra = {}, userAgent = UA) {
   const normalized = normalizeClientId(clientId);
   return appHeaders(jwt, {
     ...normalized ? { "x-capy-client-id": normalized } : {},
@@ -70,7 +70,7 @@ export function clientHeaders(jwt, clientId, extra = {}, userAgent = desktopUser
   }, userAgent);
 }
 
-export function storeHeaders(jwt, extra = {}, userAgent = desktopUserAgent(FALLBACK_DESKTOP_VERSION)) {
+export function storeHeaders(jwt, extra = {}, userAgent = UA) {
   return {
     authorization: `Bearer ${jwt}`,
     accept: "application/json",

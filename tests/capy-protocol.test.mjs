@@ -4,6 +4,9 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
+import { ChildProcess } from "node:child_process"
+import { existsSync } from "node:fs"
+import { fakeChromium } from "./fake-chromium.mjs"
 
 import {
   CAPY_APP_ORIGIN,
@@ -31,6 +34,7 @@ import {
   parseDesktopVersion,
 } from "../src/capy/adapters/capy/client-version.mjs"
 import { CapyAppClient } from "../src/capy/adapters/capy/app-client.mjs"
+import { CapyLoginSources, findBrowser } from "../src/capy/adapters/capy/browser-login.mjs"
 import { CapyPublicClient } from "../src/capy/adapters/capy/public-client.mjs"
 import { ClerkClient } from "../src/capy/adapters/capy/clerk-client.mjs"
 import { requestJson } from "../src/capy/adapters/platform/http.mjs"
@@ -83,18 +87,60 @@ function jsonResponse(value, status = 200, headers = {}) {
   })
 }
 
+test("浏览器定位：Windows 安装目录、macOS 用户应用、Linux PATH 与显式覆盖", () => {
+  const edge = "D:\\Apps\\Microsoft\\Edge\\Application\\msedge.exe"
+  const chrome = "/mock/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  const exists = file => [edge, chrome, "/opt/bin/google-chrome-stable", "/custom/browser", "google-chrome"].includes(file)
+  assert.equal(findBrowser({ platform: "win32", env: { PROGRAMFILES: "D:\\Apps" }, exists }), edge)
+  assert.equal(findBrowser({ platform: "darwin", env: { HOME: "/mock" }, exists }), chrome)
+  const env = { PATH: ":/opt/bin:/usr/bin" }
+  assert.equal(findBrowser({ platform: "linux", env, exists }), "/opt/bin/google-chrome-stable")
+  assert.equal(findBrowser({ platform: "linux", env: { PATH: ":." }, exists }), "")
+  env.MAGPIE_CAPY_BROWSER = '"/custom/browser"'
+  assert.equal(findBrowser({ platform: "linux", env, exists }), "/custom/browser")
+})
+
+test("浏览器启动被系统拒绝时返回登录错误并清理临时目录", async t => {
+  fakeChromium(t)
+  let profile
+  t.mock.method(ChildProcess.prototype, "spawn", function ({ args }) {
+    profile = args.find(arg => arg.startsWith("--user-data-dir=")).slice("--user-data-dir=".length)
+    assert.ok(existsSync(profile))
+    queueMicrotask(() => this.emit("error", new Error("spawn EACCES")))
+  })
+  await assert.rejects(new CapyLoginSources().browser(AbortSignal.timeout(1500)), {
+    name: "CapyError", message: /MAGPIE_CAPY_BROWSER/,
+  })
+  assert.ok(profile && !existsSync(profile))
+})
+
 test("桌面端 UA / 版本常量对齐 0.14.1", () => {
   assert.equal(FALLBACK_DESKTOP_VERSION, "0.14.1")
   assert.equal(DESKTOP_CHROME_VERSION, "156.0.8078.100")
   assert.equal(DESKTOP_ELECTRON_VERSION, "45.3.3")
-  assert.equal(
-    UA,
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.14.1 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36",
-  )
+  assert.ok(UA.endsWith(" AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.14.1 Chrome/156.0.8078.100 Electron/45.3.3 Safari/537.36"))
   assert.equal(desktopUserAgent("0.14.1"), UA)
   assert.equal(desktopSecChUa(), '"Not:A-Brand";v="8", "Chromium";v="156"')
   assert.equal(parseDesktopVersion("<div>Version 0.14.1</div>"), "0.14.1")
   assert.equal(parseDesktopVersion("no version"), null)
+})
+
+test("设备注册、桌面 UA 和客户端提示使用当前平台", async () => {
+  const fetchImpl = fakeFetch(() => jsonResponse({ userCode: "test", deviceCode: "device" }))
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.14.2" })
+  await app.startDeviceCode("test", { hostname: "desktop" })
+  const { body, headers } = fetchImpl.calls[0].init
+  const device = JSON.parse(body)
+  assert.equal(device.os, process.platform)
+  assert.equal(device.arch, process.arch === "arm64" ? "arm64" : "x86_64")
+  const [name, platform] = {
+    win32: ["Windows", "Windows NT 10.0; Win64; x64"],
+    darwin: ["macOS", "Macintosh; Intel Mac OS X 10_15_7"],
+    linux: ["Linux", process.arch === "arm64" ? "X11; Linux aarch64" : "X11; Linux x86_64"],
+  }[process.platform]
+  assert.equal(headers["sec-ch-ua-platform"], JSON.stringify(name))
+  assert.ok(UA.startsWith(`Mozilla/5.0 (${platform}) `))
+  assert.equal(headers["user-agent"], UA.replace("Capy/0.14.1", "Capy/0.14.2"))
 })
 
 test("桌面版本探测不阻塞首个请求，后台更新后续 UA", async () => {
@@ -299,6 +345,18 @@ test("matchWorkspaceRoot/matchProject：按最长目录前缀匹配工作区，�
   assert.equal(matchProject(projects, ["wengchengjian/tlbb-rewrite"], "F:\\project\\tlbb-rewrite").id, "project_tlbb")
   assert.equal(matchProject(projects, [], "F:\\project\\magpie-capy").id, "project_magpie")
   assert.equal(matchProject(projects, ["someone/unknown"], "F:\\project\\unknown"), undefined)
+})
+
+test("跨平台工作区按路径自身的格式匹配，盘符与 POSIX 根互不混用", () => {
+  const windows = { root: "C:\\Projects\\Capy", deviceId: "pc" }
+  const posix = { root: "/Projects/Capy", deviceId: "mac" }
+  assert.equal(matchWorkspaceRoot("c:/projects/CAPY/src", [posix, windows]).deviceId, "pc")
+  assert.equal(matchWorkspaceRoot("/Projects/Capy/src", [windows, posix]).deviceId, "mac")
+  assert.equal(matchWorkspaceRoot("/projects/capy/src", [posix], "win32"), undefined)
+  assert.equal(matchWorkspaceRoot("relative/src", [{ root: "relative" }]), undefined)
+  assert.equal(isPathInside("/", "C:/Projects/Capy"), false)
+  assert.equal(isPathInside("/Projects/Capy", "/Projects/Capy-two"), false)
+  assert.equal(isPathInside("\\\\server\\share\\Repo", "\\\\server\\share\\repo\\lib"), true)
 })
 
 test("CapyAppClient.listProjects/listDeviceWorkspaces 解析项目仓库与设备工作区", async () => {

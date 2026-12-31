@@ -104,6 +104,8 @@ export function workspaceFromEnv(env = process.env) {
 }
 
 export function detectGitRepo(root) {
+  if (!isLocalWorkspaceRoot(root))
+    return "";
   try {
     const url = execFileSync("git", ["-C", root, "remote", "get-url", "origin"], {
       encoding: "utf8",
@@ -118,39 +120,42 @@ export function detectGitRepo(root) {
   }
 }
 
-function looksWindows(value) {
-  return /^[A-Za-z]:[\\/]/u.test(String(value ?? "")) || /^\\\\/u.test(String(value ?? ""));
-}
-
-function pathImpl(platform, ...values) {
-  if (platform === "win32")
+// 同一份设备列表可以包含不同系统的路径，不能让 resolve() 补上宿主的盘符或当前目录。
+function pathImpl(value) {
+  if (typeof value !== "string" || value.includes("\0"))
+    return undefined;
+  if (/^[A-Za-z]:[\\/]|^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/u.test(value))
     return path.win32;
-  return values.some(looksWindows) ? path.win32 : path.posix;
+  return path.posix.isAbsolute(value) ? path.posix : undefined;
 }
 
-export function normalizePathForMatch(value, platform) {
-  const p = pathImpl(platform, value);
-  const resolved = p.resolve(String(value ?? ""));
+export function isLocalWorkspaceRoot(root) {
+  return pathImpl(root)?.sep === path.sep;
+}
+
+export function normalizePathForMatch(value) {
+  const p = pathImpl(value);
+  if (!p)
+    return "";
+  const resolved = p.resolve(value);
   return p === path.win32 ? resolved.toLowerCase() : resolved;
 }
 
-export function isPathInside(root, target, platform) {
-  const p = pathImpl(platform, root, target);
-  const base = normalizePathForMatch(root, p === path.win32 ? "win32" : "linux");
-  const abs = normalizePathForMatch(target, p === path.win32 ? "win32" : "linux");
-  const rel = p.relative(base, abs);
+export function isPathInside(root, target) {
+  const p = pathImpl(root);
+  if (!p || p !== pathImpl(target))
+    return false;
+  const rel = p.relative(root, target);
   return rel === "" || rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
 }
 
-export function matchWorkspaceRoot(workDir, candidates, platform = process.platform) {
+export function matchWorkspaceRoot(workDir, candidates) {
   let best;
   let bestLength = -1;
   for (const candidate of candidates ?? []) {
-    if (!candidate || typeof candidate.root !== "string" || !candidate.root.trim())
+    if (!isPathInside(candidate?.root, workDir))
       continue;
-    if (!isPathInside(candidate.root, workDir, platform))
-      continue;
-    const length = normalizePathForMatch(candidate.root, platform).length;
+    const length = normalizePathForMatch(candidate.root).length;
     if (length > bestLength) {
       best = candidate;
       bestLength = length;

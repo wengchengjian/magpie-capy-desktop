@@ -5,7 +5,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -19,6 +19,7 @@ import {
   newInstallId,
   probeHardware,
   resolveWorktreeBase,
+  stateDir,
 } from "../src/capy/adapters/capy/device-tunnel.mjs"
 import { parseClientTools, ToolBridgeHub } from "../src/capy/application/tool-bridge.mjs"
 import { isAccountSuspended } from "../src/capy/domain/errors.mjs"
@@ -96,6 +97,18 @@ test("机器工具能力：默认 full，files 只允许文件类，off 全部�
   assert.equal(allowedHandlers("off").size, 0)
 })
 
+test("设备与会话状态目录按系统选择，忽略相对的系统目录，显式覆盖优先", () => {
+  const win = { platform: "win32", home: "C:\\home", env: {} }
+  assert.equal(stateDir(win), "C:\\home\\AppData\\Local\\magpie-capy-desktop")
+  assert.equal(stateDir({ ...win, env: { LOCALAPPDATA: "D:\\Local" } }), "D:\\Local\\magpie-capy-desktop")
+  assert.equal(stateDir({ platform: "darwin", home: "/mock", env: {} }),
+    "/mock/Library/Application Support/magpie-capy-desktop")
+  const linux = { platform: "linux", home: "/mock" }
+  assert.equal(stateDir({ ...linux, env: { XDG_STATE_HOME: "relative" } }), "/mock/.local/state/magpie-capy-desktop")
+  assert.equal(stateDir({ ...linux, env: { XDG_STATE_HOME: "/state" } }), "/state/magpie-capy-desktop")
+  assert.equal(stateDir({ ...linux, env: { XDG_STATE_HOME: "/state", MAGPIE_CAPY_STATE_DIR: "/custom" } }), "/custom")
+})
+
 test("路径约束：拒绝越界、Windows UNC/设备路径与盘符相对路径", () => {
   const base = tempDir()
   try {
@@ -113,6 +126,20 @@ test("路径约束：拒绝越界、Windows UNC/设备路径与盘符相对路�
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test("工作区根目录经过符号链接时接受根内绝对路径，仍拒绝指向外部的链接", t => {
+  const dir = tempDir()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const root = join(dir, "workspace")
+  const alias = join(dir, "alias")
+  mkdirSync(root)
+  symlinkSync(root, alias, "junction")
+  symlinkSync(dir, join(root, "outside"), "junction")
+  const result = confine(alias, join(alias, "repo", "new.txt"))
+  assert.equal(result.real, join(realpathSync(root), "repo", "new.txt"))
+  assert.equal(confine(alias, join(alias, "outside", "file")).ok, false)
+  assert.equal(confine(alias, join(dir, "sibling")).ok, false)
 })
 
 test("JamRootRegistry：按 jam id 记录 root，TTL 与容量有界", () => {
@@ -137,7 +164,7 @@ test("machineResult：worktree_ensure/read/write/edit/file_read/file_write 与�
     const ensured = await machineResult("worktree_ensure", { root: "repo" }, { base, root: base, capability: "files" })
     assert.equal(ensured.status, "succeeded")
     assert.equal(ensured.result.created, true)
-    assert.ok(ensured.result.root.startsWith(base))
+    assert.equal(ensured.result.root, join(realpathSync(base), "repo"))
 
     const outside = await machineResult("worktree_ensure", { root: "../escape" }, { base, root: base, capability: "files" })
     assert.equal(outside.status, "failed")
@@ -490,7 +517,7 @@ test("HeadlessDevice 支持多个 linked 工作区：worktree_ensure 按请求 r
       capability: "files",
     })
     assert.equal(ensuredWorktree.status, "succeeded")
-    assert.ok(ensuredWorktree.result.root.startsWith(base))
+    assert.equal(ensuredWorktree.result.root, join(realpathSync(base), "jam_1"))
     device.bindWorkspace("jam_2", second)
     assert.equal(device.roots.get("jam_2"), second)
   } finally {
@@ -512,6 +539,7 @@ test("HeadlessDeviceRuntime 会把本机存在的设备工作区镜像到无头�
       return [
         { id: "device_desktop", connected: true, workspaces: [{ root: linked, repos: ["owner/repo"] }] },
         { id: "device_remote", connected: true, workspaces: [{ root: join(linked, "missing-on-this-machine"), repos: ["owner/remote"] }] },
+        { id: "other", connected: true, workspaces: [{ root: ".", repos: ["owner/other"] }] },
       ]
     },
     async renameDevice() {},
@@ -843,6 +871,69 @@ test("HeadlessDeviceRuntime：隧道被拒时探测 /app/me，确认暂停后不
   assert.equal(FakeWebSocket.instances.length, 2)
   assert.equal(pairCalls, 0)
   runtime.close()
+})
+
+test("设备密钥库：按状态目录和账号隔离，完整恢复配对，清除单个账号", async t => {
+  const base = tempDir()
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const entries = new Map()
+  const secrets = {
+    async get({ name }) { return entries.get(name) ?? null },
+    async set({ service, name, value }) {
+      assert.equal(service, "magpie-capy-desktop")
+      entries.set(name, value)
+    },
+    async delete({ name }) { return entries.delete(name) },
+  }
+  const store = new FileSecretStore(base, { secrets })
+  const first = { orgId: "org", deviceId: "d1", name: "host", token: "capyd_fixture_one", installId: "i1" }
+  const second = { ...first, deviceId: "d2", token: "capyd_fixture_two" }
+  await store.save("a/b@org", first)
+  await store.save("a:b@org", second)
+  assert.equal(entries.size, 2)
+  assert.deepEqual(readdirSync(base), [])
+  assert.equal(await new FileSecretStore(join(base, "other"), { secrets }).load("a/b@org"), null)
+  const restored = new FileSecretStore(base, { secrets })
+  assert.deepEqual(await restored.load("a/b@org"), first)
+  await restored.clear("a/b@org")
+  assert.equal(await restored.load("a/b@org"), null)
+  assert.deepEqual(await restored.load("a:b@org"), second)
+})
+
+test("设备密钥库锁定时中止配对，不写明文或透传系统错误", async t => {
+  const base = tempDir()
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const locked = async () => { throw new Error("private detail") }
+  const store = new FileSecretStore(base, { secrets: { get: locked, set: locked } })
+  const app = { async sessionJwt() { return "jwt" }, startDeviceCode: t.mock.fn() }
+  const runtime = new HeadlessDeviceRuntime({ app, store, env: {} })
+  t.after(() => runtime.close())
+  const failed = error => error.kind === "upstream_unavailable" && /密钥库/.test(error.message) && !error.message.includes("private detail")
+  const session = { uid: "u", orgId: "org" }
+  await assert.rejects(runtime.owns(session, "device"), failed)
+  await assert.rejects(runtime.ensure(session), failed)
+  assert.equal(app.startDeviceCode.mock.callCount(), 0)
+  await assert.rejects(store.save("u@org", { token: "capyd_fixture_one" }), failed)
+  assert.deepEqual(readdirSync(base), [])
+})
+
+test("设备文件存储：原子保存、恢复和清除，仅处理自己的文件", async t => {
+  const base = tempDir()
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const store = new FileSecretStore(base, { secrets: null })
+  const credential = { orgId: "org", deviceId: "d", name: "host", token: "capyd_fixture_one" }
+  writeFileSync(join(base, "unrelated.tmp"), "other")
+  await store.save("u@org", credential)
+  assert.deepEqual(await store.load("u@org"), credential)
+  const file = store.fileOf("u@org")
+  if (process.platform === "win32") {
+    assert.ok(!readFileSync(file, "utf8").includes(credential.token))
+  } else {
+    assert.equal(statSync(base).mode & 0o777, 0o700)
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+  }
+  await store.clear("u@org")
+  assert.deepEqual(readdirSync(base), ["unrelated.tmp"])
 })
 
 test("FileSecretStore：缺失状态返回 null；文件名做安全化；默认设备名与 worktree base 可用", async () => {

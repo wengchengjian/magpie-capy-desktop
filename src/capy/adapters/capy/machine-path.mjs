@@ -86,7 +86,11 @@ export function confine(root, raw, options = {}) {
   } catch {
     return refuse("worktree root is not readable");
   }
-  const abs = p.resolve(baseReal, value);
+  // macOS 的 /var 等路径可能是链接。先把根目录别名下的绝对路径映射到真实根，再逐段检查。
+  const target = baseAbs !== baseReal && p.isAbsolute(value) && isInside(baseAbs, value, platform)
+    ? p.relative(baseAbs, value)
+    : value;
+  const abs = p.resolve(baseReal, target);
   if (!isInside(baseReal, abs, platform))
     return refuse("outside worktree root");
   const walked = walkWithinRoot(baseReal, abs, platform, p);
