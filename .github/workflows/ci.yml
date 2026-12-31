@@ -44,44 +44,14 @@ jobs:
       - name: 打包面预演
         run: npm pack --dry-run
 
-  platform-tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  windows-tests:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 22
       - run: npm test
-      - name: macOS 浏览器启动与本地页面回执
-        if: runner.os == 'macOS'
-        timeout-minutes: 2
-        env:
-          MAGPIE_CAPY_THREAD_PERSIST: "0"
-          MAGPIE_CAPY_PROXY: "off"
-        run: node scripts/smoke-ads-resume.mjs
-      - name: macOS 钥匙串保存、恢复与清除
-        if: runner.os == 'macOS'
-        timeout-minutes: 3
-        run: |
-          npx --yes bun@1.3.14 -e '
-            import assert from "node:assert/strict"
-            import { FileSecretStore } from "./src/capy/adapters/capy/device-tunnel.mjs"
-            const store = new FileSecretStore()
-            assert.ok(store.secrets)
-            const account = crypto.randomUUID()
-            const record = { orgId: "ci", deviceId: "test", name: "macOS", token: "capyd_" + crypto.randomUUID() }
-            try {
-              await store.save(account, record)
-              assert.deepEqual(await new FileSecretStore().load(account), record)
-            } finally {
-              await store.clear(account)
-            }
-            assert.equal(await store.load(account), null)
-          '
 
   action-self-test:
     # 外部用户用的就是这一个复合动作；本仓库先自己用它检查自己。

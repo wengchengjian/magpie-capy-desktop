@@ -6,7 +6,7 @@
 
 | 项目 | 说明 |
 |---|---|
-| 支持系统 | Windows、macOS、Linux |
+| 支持系统 | Windows、Linux（CI 实测），macOS（仅模拟验证） |
 | 登录方式 | 浏览器登录 / 两框 Cookie / 本机导入（仅 Windows） |
 | 模型 | 77 条静态快照 + 2 条免费广告模型；登录后跟随账号目录 |
 | 对话 | realtime WebSocket 优先，失败回退公共 SSE；线程复用与子代理隔离 |
