@@ -8,16 +8,16 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.3.27` |
+| 当前版本 | `0.3.29` |
 | provider id | `capy` |
 | 显示名 | `Capy 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.14.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
 
-## 二、当前状态（2026-12-29）
+## 二、当前状态（2026-12-31）
 
 ```text
-功能分支    feat/ads-wait-resume
-版本        0.3.27
+功能分支    test/cross-platform
+版本        0.3.29
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.14.1 逆向对齐
 ```
 
@@ -26,6 +26,11 @@
 | `src/` 模块 | 32 个（另有 `src/capy/**` 53 个协议实现） |
 | `tests/` | 50 个 / 687 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
+
+0.3.29 本地与远端验证
+
+- 687 项测试通过，覆盖 Windows、Linux 和 macOS ARM64 离线模拟路径，包括浏览器定位、设备注册、桌面请求头、状态目录与钥匙串选择。
+- 插件检查（45/45）、文档检查（4/4）、错误码、UA、隐私扫描、评分卡和打包预演全过；远端 Windows 与 Linux CI 各通过 687/687。
 
 0.3.27 本地验证
 
