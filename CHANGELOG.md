@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.29 — 2026-12-31
+
+**完成 Windows、macOS 和 Linux 跨平台适配，并接入平台验证**
+
+- 按 Windows、macOS 和 Linux 选择设备标识、状态目录、浏览器路径、桌面请求头和设备密钥库，支持环境变量覆盖与 Linux 无桌面会话降级。
+- 新增 macOS ARM64 离线模拟测试，覆盖登录入口、设备注册、浏览器定位、请求头和钥匙串选择；CI 增加 Windows 实机测试，Linux 继续在 Ubuntu 实跑。
+- 687 项测试全部通过，跨平台相关变更覆盖 `src/capy/adapters/capy`、`src/capy/application/workspace-target.mjs`、`src/capy/domain/workspace.mjs` 和 `tests/capy-macos.test.mjs`。
+
 ## 0.3.28 — 2026-12-30
 
 **广告线程页改由静音无头 Chromium 后台加载，修复长程任务中的工具调用、文本读取与模型窗口问题**

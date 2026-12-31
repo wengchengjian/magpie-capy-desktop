@@ -2,6 +2,15 @@ export const CAPY_DOWNLOAD_URL = "https://capy.ai/download";
 export const FALLBACK_DESKTOP_VERSION = "0.14.1";
 export const DESKTOP_CHROME_VERSION = "156.0.8078.100";
 export const DESKTOP_ELECTRON_VERSION = "45.3.3";
+export const DEVICE_OS = ["win32", "darwin"].includes(process.platform) ? process.platform : "linux";
+export const DEVICE_ARCH = process.arch === "arm64" ? "arm64" : "x86_64";
+// Chromium 在 Apple Silicon 上也使用固定的 macOS UA，设备注册单独报告实际架构。
+const platform = {
+  win32: { name: "Windows", ua: "Windows NT 10.0; Win64; x64" },
+  darwin: { name: "macOS", ua: "Macintosh; Intel Mac OS X 10_15_7" },
+  linux: { name: "Linux", ua: DEVICE_ARCH === "arm64" ? "X11; Linux aarch64" : "X11; Linux x86_64" }
+}[DEVICE_OS];
+export const SEC_CH_UA_PLATFORM = JSON.stringify(platform.name);
 export const UA = desktopUserAgent(FALLBACK_DESKTOP_VERSION);
 export const DEFAULT_VERSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_VERSION_TIMEOUT_MS = 1500;
@@ -15,7 +24,7 @@ export function parseDesktopVersion(html) {
 }
 
 export function desktopUserAgent(version) {
-  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/${version} Chrome/${DESKTOP_CHROME_VERSION} Electron/${DESKTOP_ELECTRON_VERSION} Safari/537.36`;
+  return `Mozilla/5.0 (${platform.ua}) AppleWebKit/537.36 (KHTML, like Gecko) Capy/${version} Chrome/${DESKTOP_CHROME_VERSION} Electron/${DESKTOP_ELECTRON_VERSION} Safari/537.36`;
 }
 
 export function desktopSecChUa() {

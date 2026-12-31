@@ -767,6 +767,26 @@ test("WorkspaceResolver：按 workDir 匹配项目与设备工作区，优先已
   assert.equal(deviceCalls, 1)
 })
 
+test("WorkspaceResolver：等价路径按首选设备的目录和仓库解析项目", async () => {
+  const resolver = new WorkspaceResolver({ app: {
+    async listProjects() {
+      return [{ id: "a", repos: ["org/a"] }, { id: "b", repos: ["org/b"] }]
+    },
+    async listDeviceWorkspaces() {
+      return [
+        { id: "offline", connected: false, workspaces: [{ root: "D:\\Repo", repos: ["org/a"] }] },
+        { id: "online", connected: true, workspaces: [{ root: "d:/repo/", repos: ["org/b"] }] },
+      ]
+    },
+  } })
+  const target = await resolver.resolve({ uid: "user", orgId: "org" }, "jwt", "D:/Repo/src")
+  assert.deepEqual(target, {
+    projectId: "b",
+    deviceId: "online",
+    workspace: { kind: "linked", root: "d:/repo/" },
+  })
+})
+
 test("ChatUseCase：workDir 自动解析到外部设备时跳过无头设备，并透传项目与工作区", async () => {
   const calls = { create: [], ensure: 0 }
   const session = {

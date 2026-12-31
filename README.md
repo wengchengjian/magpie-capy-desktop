@@ -6,15 +6,16 @@
 
 | 项目 | 说明 |
 |---|---|
-| 登录方式 | 本机导入 / 浏览器登录 / 两框 Cookie |
+| 支持系统 | Windows、Linux（CI 实测），macOS（仅模拟验证） |
+| 登录方式 | 浏览器登录 / 两框 Cookie / 本机导入（仅 Windows） |
 | 模型 | 77 条静态快照 + 2 条免费广告模型；登录后跟随账号目录 |
 | 对话 | realtime WebSocket 优先，失败回退公共 SSE；线程复用与子代理隔离 |
 | 兼容层 | OpenAI Chat Completions / Responses API、原生 SSE、工具调用桥、图片/PDF 附件 |
-| 机器工具 | 默认 `full`，可设 `files` 或 `off`；SSRF 防护、DPAPI、路径约束、日志脱敏 |
+| 机器工具 | 默认 `full`，可设 `files` 或 `off`；SSRF 防护、路径约束、日志脱敏 |
 
 ## 功能
 
-- **三种登录**：Windows 本机 Capy 客户端凭据导入；浏览器 CDP 登录（Chrome / Edge / Chromium / Brave）；粘贴 Cookie（支持 Cookie-Editor JSON）。
+- **登录**支持 Chrome、Edge、Chromium、Brave，也可粘贴 Cookie（支持 Cookie-Editor JSON）。Windows 还可从本机 Capy 客户端导入。
 - **协议对齐**：桌面端 UA、五项 client features、32-hex client id、IANA 时区、设备隧道 hello、持久化 `installId` 与硬件信息。
 - **对话与线程**：realtime 优先；未产出内容前失败自动回退公共 SSE；按账号/组织/模型/工作区/客户端指纹复用 Capy 线程并持久化，子代理各自隔离；支持 `previous_response_id` 与 `conversation`。
 - **工具调用**：客户端工具通过 JSON 信封执行；Capy 原生设备工具经 hold/settle 工具桥挂起并映射为客户端 `tool_calls`，结果回填后同 jam 继续。
@@ -39,13 +40,17 @@
 
 ## 登录
 
-在 magpie 的供应商卡片选择 `Capy 助手`，然后任选一种：
+在 magpie 的供应商卡片选择 `Capy 助手`。Windows 提供以下三种方式，macOS 和 Linux 从浏览器登录开始。
 
 1. **本机导入**（仅 Windows）：读取 `%APPDATA%\Capy` 凭据，用 DPAPI 解出 AES key 后解密 `clientJwt`，不启动桌面端。
 2. **浏览器登录**：启动临时 Chromium profile 打开 Capy 登录页，经 CDP 读取 Clerk 会话与 Cookie，完成后清理临时目录。
 3. **粘贴 Cookie**：无头/服务器适用。第一框粘贴发往 `clerk.capy.ai` 的完整 Cookie 请求头（含 `__client`），第二框粘贴 `__session` 或 Clerk session id。
 
+插件在 Windows 的程序安装目录、macOS 的 `/Applications` 和 `~/Applications`、Linux 的 `PATH` 中查找浏览器。自定义安装位置可用 `MAGPIE_CAPY_BROWSER` 指定浏览器可执行文件的完整路径。
+
 登录后调用 `/app/me`、`/app/organizations`，选组织并 mint `capy_` API key；公共 API 用该 key，`/app` 请求用 Clerk 会话换票。
+
+插件的设备配对信息按账号和状态目录隔离。Windows 使用 DPAPI。支持 `Bun.secrets` 的宿主在 macOS 使用钥匙串，在有会话总线的 Linux 上使用 Secret Service。非 Windows 宿主缺少该接口或 Linux 没有会话总线时，设备令牌以明文写入仅当前用户可读写的文件，并记录提示。
 
 ## 安装
 

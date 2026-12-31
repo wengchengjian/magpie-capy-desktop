@@ -44,6 +44,15 @@ jobs:
       - name: 打包面预演
         run: npm pack --dry-run
 
+  windows-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm test
+
   action-self-test:
     # 外部用户用的就是这一个复合动作；本仓库先自己用它检查自己。
     runs-on: ubuntu-latest

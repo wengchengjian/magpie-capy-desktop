@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:net";
 import fs from "node:fs";
 import os from "node:os";
@@ -15,38 +16,39 @@ const WIN_BROWSERS = [
   ["Chromium", "Application", "chrome.exe"],
   ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]
 ];
-function exists(file) {
+function isExecutable(file) {
   try {
+    fs.accessSync(file, fs.constants.X_OK);
     return fs.statSync(file).isFile();
   } catch {
     return false;
   }
 }
-export function findBrowser() {
-  const explicit = String(process.env.MAGPIE_CAPY_BROWSER ?? "").trim().replace(/^"|"$/gu, "");
+export function findBrowser({ platform = process.platform, env = process.env, exists = isExecutable } = {}) {
+  const explicit = String(env.MAGPIE_CAPY_BROWSER ?? "").trim().replace(/^"|"$/gu, "");
   if (explicit && exists(explicit))
     return explicit;
   const candidates = [];
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     const roots = [
-      process.env.PROGRAMFILES,
-      process.env["PROGRAMFILES(X86)"],
-      process.env.LOCALAPPDATA
-    ].filter((value) => Boolean(value));
+      env.PROGRAMFILES || env.ProgramFiles,
+      env["PROGRAMFILES(X86)"] || env["ProgramFiles(x86)"],
+      env.LOCALAPPDATA
+    ].filter(root => root && path.win32.isAbsolute(root));
     for (const root of roots) {
       for (const parts of WIN_BROWSERS)
-        candidates.push(path.join(root, ...parts));
+        candidates.push(path.win32.join(root, ...parts));
     }
-  } else if (process.platform === "darwin") {
-    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
+  } else if (platform === "darwin") {
+    for (const root of ["/Applications", path.posix.join(env.HOME || os.homedir(), "Applications")]) {
+      for (const name of ["Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser"])
+        candidates.push(path.posix.join(root, name + ".app", "Contents", "MacOS", name));
+    }
   } else {
-    const pathDirs = String(process.env.PATH ?? "").split(":");
-    for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]) {
-      for (const dir of pathDirs) {
-        const file = path.join(dir, name);
-        if (exists(file))
-          candidates.push(file);
-      }
+    const pathDirs = (env.PATH || "/usr/local/bin:/usr/bin:/bin:/snap/bin").split(":").filter(path.posix.isAbsolute);
+    for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable", "brave-browser", "brave"]) {
+      for (const dir of pathDirs)
+        candidates.push(path.posix.join(dir, name));
     }
   }
   return candidates.find(exists) ?? "";
@@ -287,7 +289,12 @@ async function chromiumLogin(options = {}) {
     let port = 0;
     for (let attempt = 0;attempt < 3 && !port; attempt += 1) {
       const tryPort = attempt === 0 ? 0 : await freePort();
-      child = spawn(exe, launchArgs(tryPort, profile), { stdio: "ignore", windowsHide: false });
+      try {
+        child = spawn(exe, launchArgs(tryPort, profile), { stdio: "ignore", windowsHide: false });
+        await once(child, "spawn");
+      } catch (cause) {
+        throw new CapyError("invalid_request", "无法启动浏览器，请检查 MAGPIE_CAPY_BROWSER 指向的文件和执行权限", { cause });
+      }
       if (tryPort === 0) {
         port = await waitDevToolsFile(profile, signal, 15000);
         if (!port) {
